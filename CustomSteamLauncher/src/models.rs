@@ -1,0 +1,60 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionState {
+    pub steam_id: Option<u64>,
+    pub refresh_token: Option<String>,
+    pub client_instance_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnedGame {
+    pub app_id: u32,
+    pub name: String,
+    pub playtime_forever_minutes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalGame {
+    pub app_id: u32,
+    pub name: String,
+    pub install_dir: PathBuf,
+    pub proton_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameModel {
+    pub app_id: u32,
+    pub name: String,
+    pub playtime_forever_minutes: Option<u32>,
+    pub install_dir: Option<PathBuf>,
+    pub proton_version: Option<String>,
+    pub image_cache_path: Option<PathBuf>,
+}
+
+impl GameModel {
+    pub fn installed(&self) -> bool {
+        self.install_dir.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryGame {
+    pub app_id: u32,
+    pub name: String,
+    pub playtime_forever_minutes: Option<u32>,
+    pub is_installed: bool,
+    pub install_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GameLibrary {
+    pub games: Vec<LibraryGame>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryFilter {
+    All,
+    Installed,
+}
