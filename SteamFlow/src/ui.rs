@@ -206,7 +206,7 @@ impl eframe::App for SteamLauncher {
                     }
                 }
             } else {
-                ui.heading("Custom Steam Launcher");
+                ui.heading("SteamFlow");
                 ui.label("Select a game from the sidebar.");
             }
         });

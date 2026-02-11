@@ -1,8 +1,8 @@
 [package]
-name = "custom-steam-launcher"
+name = "steamflow"
 version = "0.1.0"
 edition = "2021"
-description = "A custom Steam launcher using steam-vent for network/auth and egui for UI"
+description = "SteamFlow launcher using steam-vent for auth/network and egui for UI"
 license = "MIT"
 
 [dependencies]
@@ -24,3 +24,15 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 walkdir = "2"
 hex = "0.4"
 sha1 = "0.10"
+
+[package.metadata.deb]
+name = "steamflow"
+maintainer = "SteamFlow Contributors"
+copyright = "2026, SteamFlow Contributors"
+license-file = ["../LICENSE", "4"]
+section = "games"
+priority = "optional"
+depends = "$auto, libssl3"
+assets = [
+  ["../target/release/steamflow", "usr/bin/steamflow", "755"],
+]

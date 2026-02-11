@@ -145,6 +145,14 @@ Clone by running `git clone https://github.com/OpenSteamClient/OpenSteamClient.g
 Compile and run by going into OpenSteamClient and running `dotnet run`.
 Occasionally updates may break existing downloaded repos, just delete the whole repo and reclone if that happens.
 
+
+## Rust launcher prototype: SteamFlow
+
+This repository now includes **SteamFlow** (formerly `CustomSteamLauncher`) in `SteamFlow/`.
+
+- Run locally: `cargo run --manifest-path SteamFlow/Cargo.toml`
+- CI packaging: `.github/workflows/rust.yaml` builds a `.deb` package on Ubuntu 24.04.
+
 ## Testing
 If you decide to test OSC, you should report issues in GitHub issues.
 There's also a [Discord server](https://discord.gg/Vrk6sZfh9u), where you can discuss OpenSteamClient and related projects.

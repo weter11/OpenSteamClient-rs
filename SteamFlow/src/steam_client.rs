@@ -18,6 +18,7 @@ use steam_vent_proto::steammessages_player::{
 
 const ERESULT_OK: i32 = 1;
 const ERESULT_INVALID_PASSWORD: i32 = 5;
+const ERESULT_INVALID_TOKEN: i32 = 63;
 const ERESULT_NEED_2FA: i32 = 85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,7 @@ enum LoginState {
     Connected,
     AwaitingPrimaryResponse,
     AwaitingTwoFactorResponse,
+    AwaitingRefreshTokenResponse,
     Complete,
 }
 
@@ -93,24 +95,32 @@ impl SteamClient {
     }
 
     pub async fn restore_session(&mut self) -> Result<SessionState> {
-        let session = load_session().await?;
-        if session.steam_id.is_none() || session.refresh_token.is_none() {
-            bail!("no persisted session found")
-        }
+        let persisted = load_session().await?;
+        let account_name = persisted
+            .account_name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("no persisted account_name found"))?;
+        let refresh_token = persisted
+            .refresh_token
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("no persisted refresh_token found"))?;
 
         self.connect().await?;
-        Ok(session)
+        self.exchange_refresh_token(account_name, refresh_token)
+            .await
     }
 
-    pub async fn login(&mut self, user: String, pass: String) -> Result<SessionState> {
+    pub async fn login(&mut self, account_name: String, password: String) -> Result<SessionState> {
         if self.connection.is_none() {
             self.connect().await?;
         }
 
-        let password = prepare_password(&pass, self.prefer_password_hash);
+        let encrypted_password = prepare_password(&password, self.prefer_password_hash);
         let mut request = CSourceUser_Logon_Request {
-            account_name: user,
-            password,
+            account_name: account_name.clone(),
+            password: encrypted_password,
             ..Default::default()
         };
 
@@ -120,26 +130,15 @@ impl SteamClient {
         loop {
             match response.eresult {
                 ERESULT_OK => {
-                    let session = SessionState {
-                        steam_id: if response.steamid == 0 {
-                            None
-                        } else {
-                            Some(response.steamid)
-                        },
-                        refresh_token: if response.refresh_token.is_empty() {
-                            None
-                        } else {
-                            Some(response.refresh_token.clone())
-                        },
-                        client_instance_id: if response.client_instance_id == 0 {
-                            None
-                        } else {
-                            Some(response.client_instance_id)
-                        },
-                    };
-                    save_session(&session).await?;
-                    self.state = LoginState::Complete;
-                    return Ok(session);
+                    let refresh_token = response.refresh_token.clone().trim().to_string();
+
+                    if refresh_token.is_empty() {
+                        bail!("Steam logon did not return a refresh token")
+                    }
+
+                    return self
+                        .exchange_refresh_token(account_name.clone(), refresh_token)
+                        .await;
                 }
                 ERESULT_NEED_2FA => {
                     self.state = LoginState::AwaitingTwoFactorResponse;
@@ -154,6 +153,32 @@ impl SteamClient {
                     bail!("logon failed with EResult={other}")
                 }
             }
+        }
+    }
+
+    async fn exchange_refresh_token(
+        &mut self,
+        account_name: String,
+        refresh_token: String,
+    ) -> Result<SessionState> {
+        self.state = LoginState::AwaitingRefreshTokenResponse;
+
+        let request = CSourceUser_Logon_Request {
+            account_name: account_name.clone(),
+            refresh_token,
+            ..Default::default()
+        };
+
+        let response = self.send_logon_request(&request).await?;
+        match response.eresult {
+            ERESULT_OK => {
+                let session = build_session(account_name, response);
+                save_session(&session).await?;
+                self.state = LoginState::Complete;
+                Ok(session)
+            }
+            ERESULT_INVALID_TOKEN => bail!("stored refresh token is no longer valid"),
+            other => bail!("refresh token logon failed with EResult={other}"),
         }
     }
 
@@ -194,7 +219,6 @@ impl SteamClient {
         self.fetch_owned_games().await
     }
 
-    /// Fetch launch info using PICS product metadata.
     pub async fn get_launch_info(&mut self, appid: u32) -> Result<LaunchInfo> {
         let connection = self
             .connection
@@ -276,6 +300,27 @@ impl SteamClient {
             )
             .await
             .context("failed to exchange CSourceUser_Logon messages")
+    }
+}
+
+fn build_session(account_name: String, response: CSourceUser_Logon_Response) -> SessionState {
+    SessionState {
+        account_name: Some(account_name),
+        steam_id: if response.steamid == 0 {
+            None
+        } else {
+            Some(response.steamid)
+        },
+        refresh_token: if response.refresh_token.is_empty() {
+            None
+        } else {
+            Some(response.refresh_token)
+        },
+        client_instance_id: if response.client_instance_id == 0 {
+            None
+        } else {
+            Some(response.client_instance_id)
+        },
     }
 }
 
