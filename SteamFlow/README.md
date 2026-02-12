@@ -30,13 +30,14 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 
 ## GUI
 - Integrated authentication panel (account/password + optional Steam Guard code).
-- UI display of available confirmation methods before guard code entry.
-- Automatic re-auth fallback when token/session failures are detected in runtime actions.
+- Confirmation-type specific Steam Guard hints: email/device code vs mobile approval flow.
+- Validation messaging when a code is required but missing.
+- Automatic re-auth fallback when token/session failures are detected in runtime actions (library refresh, launch metadata fetch).
 - Sidebar game list and "Show Installed Only" filter.
 - Steam CDN image download + on-disk cache (`./config/SteamFlow/images`) with egui texture loading.
 - Launch actions:
   - installed -> green `PLAY`
-  - not installed -> blue `INSTALL`
+  - not installed -> queue install/download pipeline skeleton
 
 ## Launch flow
 - Product metadata lookup through PICS.
@@ -46,3 +47,11 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 ```bash
 cargo run --manifest-path SteamFlow/Cargo.toml
 ```
+
+
+## Install/download pipeline skeleton
+- Added a local pipeline model with staged progression:
+  1. content manifest
+  2. depot download
+  3. install-state finalize
+- Current implementation is intentionally a skeleton used to wire UI state and future network/integrity integration.

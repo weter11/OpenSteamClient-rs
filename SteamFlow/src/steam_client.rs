@@ -136,6 +136,11 @@ impl SteamClient {
         }
     }
 
+    pub fn invalidate_session(&mut self) {
+        self.connection = None;
+        self.state = LoginState::Connected;
+    }
+
     pub fn connected_seconds(&self) -> Option<u64> {
         self.connected_at.map(|v| v.elapsed().as_secs())
     }

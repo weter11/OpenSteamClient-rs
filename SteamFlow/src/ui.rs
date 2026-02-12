@@ -1,4 +1,5 @@
 use crate::config::opensteam_image_cache_dir;
+use crate::install::{InstallPipeline, InstallStage};
 use crate::library::{build_game_library, scan_installed_app_paths};
 use crate::models::LibraryGame;
 use crate::steam_client::{LaunchTarget, SteamClient};
@@ -26,6 +27,8 @@ pub struct SteamLauncher {
     auth_password: String,
     auth_guard_code: String,
     needs_reauth: bool,
+    install_pipeline: InstallPipeline,
+    install_log: Vec<String>,
 }
 
 impl SteamLauncher {
@@ -52,6 +55,8 @@ impl SteamLauncher {
             auth_password: String::new(),
             auth_guard_code: String::new(),
             needs_reauth: !authenticated,
+            install_pipeline: InstallPipeline::default(),
+            install_log: Vec::new(),
         }
     }
 
@@ -124,6 +129,47 @@ impl SteamLauncher {
         });
     }
 
+    fn process_install_pipeline(&mut self) {
+        for event in self.install_pipeline.tick() {
+            self.install_log.push(format!(
+                "App {} -> {:?}: {}",
+                event.app_id, event.stage, event.message
+            ));
+            self.status = format!("Install pipeline: App {} {:?}", event.app_id, event.stage);
+        }
+
+        if self.install_log.len() > 8 {
+            let drop_count = self.install_log.len() - 8;
+            self.install_log.drain(0..drop_count);
+        }
+    }
+
+    fn confirmation_validation_message(&self) -> Option<String> {
+        let prompts = self.client.pending_confirmations();
+        if prompts.is_empty() {
+            return None;
+        }
+
+        let requires_code = prompts.iter().any(|p| p.code_kind.is_some());
+        let has_approval = prompts
+            .iter()
+            .any(|p| p.method_type.contains("confirmation") || p.code_kind.is_none());
+
+        if requires_code && self.auth_guard_code.trim().is_empty() {
+            return Some(
+                "A Steam Guard code is required. Enter email/device code and retry.".to_string(),
+            );
+        }
+
+        if has_approval {
+            return Some(
+                "Approve this login in Steam Mobile if prompted, then retry login.".to_string(),
+            );
+        }
+
+        None
+    }
+
     fn refresh_library(&mut self) {
         let owned = match self.runtime.block_on(self.client.fetch_owned_games()) {
             Ok(games) => games,
@@ -131,6 +177,7 @@ impl SteamLauncher {
                 self.status = format!("Failed to refresh library: {err}");
                 if SteamClient::is_auth_error_text(&err.to_string()) {
                     self.needs_reauth = true;
+                    self.client.invalidate_session();
                 }
                 return;
             }
@@ -147,6 +194,11 @@ impl SteamLauncher {
     fn handle_auth_submit(&mut self) {
         if self.auth_username.trim().is_empty() || self.auth_password.trim().is_empty() {
             self.status = "Enter username and password".to_string();
+            return;
+        }
+
+        if let Some(validation) = self.confirmation_validation_message() {
+            self.status = validation;
             return;
         }
 
@@ -185,6 +237,7 @@ impl SteamLauncher {
                 self.status = format!("Failed to get launch info: {err}");
                 if SteamClient::is_auth_error_text(&err.to_string()) {
                     self.needs_reauth = true;
+                    self.client.invalidate_session();
                 }
                 return;
             }
@@ -221,13 +274,17 @@ impl SteamLauncher {
             ui.separator();
             ui.label("Steam Guard confirmation methods required:");
             for prompt in prompts {
-                let code_hint = match prompt.code_kind {
-                    Some(_) => " (code input supported)",
-                    None => "",
+                let hint = match prompt.code_kind {
+                    Some(crate::steam_client::GuardCodeKind::Email) => "enter email code",
+                    Some(crate::steam_client::GuardCodeKind::Device) => "enter device code",
+                    None if prompt.method_type.contains("confirmation") => {
+                        "approve in Steam Mobile"
+                    }
+                    None => "no direct code input",
                 };
                 ui.label(format!(
-                    "- {}{}: {}",
-                    prompt.method_type, code_hint, prompt.details
+                    "- {} [{}]: {}",
+                    prompt.method_type, hint, prompt.details
                 ));
             }
             ui.horizontal(|ui| {
@@ -245,6 +302,7 @@ impl SteamLauncher {
 impl eframe::App for SteamLauncher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_image_results(ctx);
+        self.process_install_pipeline();
 
         egui::TopBottomPanel::top("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -257,6 +315,9 @@ impl eframe::App for SteamLauncher {
                 ui.label("Proton path (for Windows games):");
                 ui.text_edit_singleline(&mut self.proton_path_for_windows);
             });
+            if let Some(last) = self.install_log.last() {
+                ui.label(last);
+            }
         });
 
         egui::SidePanel::left("sidebar")
@@ -307,6 +368,16 @@ impl eframe::App for SteamLauncher {
 
                 ui.heading(egui::RichText::new(game.name.clone()).size(30.0));
                 ui.label(format!("AppID: {}", game.app_id));
+                if let Some(job) =
+                    self.install_pipeline.jobs().iter().find(|job| {
+                        job.app_id == game.app_id && job.stage != InstallStage::Complete
+                    })
+                {
+                    ui.label(format!(
+                        "Install pipeline stage: {:?} ({}%)",
+                        job.stage, job.progress_percent
+                    ));
+                }
 
                 ui.add_space(12.0);
                 if game.is_installed {
@@ -331,7 +402,9 @@ impl eframe::App for SteamLauncher {
                     .min_size(egui::vec2(160.0, 42.0));
 
                     if ui.add(button).clicked() {
-                        println!("Clicked Play on {}", game.app_id);
+                        self.install_pipeline.enqueue(game.app_id);
+                        self.status =
+                            format!("Queued install pipeline skeleton for app {}", game.app_id);
                     }
                 }
             } else {
