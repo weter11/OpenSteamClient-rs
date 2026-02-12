@@ -17,6 +17,14 @@ pub struct OwnedGame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub steam_id: u64,
+    pub account_name: String,
+    pub game_count: usize,
+    pub is_online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalGame {
     pub app_id: u32,
     pub name: String,

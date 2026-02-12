@@ -33,6 +33,25 @@ impl Default for LauncherConfig {
     }
 }
 
+pub fn detect_steam_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = [PathBuf::from(r"C:\Program Files (x86)\Steam")];
+        return candidates.into_iter().find(|path| path.exists());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").ok()?;
+        let candidates = [
+            PathBuf::from(&home).join(".steam/steam"),
+            PathBuf::from(&home).join(".local/share/Steam"),
+            PathBuf::from(&home).join(".steam/root"),
+        ];
+        candidates.into_iter().find(|path| path.exists())
+    }
+}
+
 pub fn config_dir() -> Result<PathBuf> {
     let dirs = ProjectDirs::from("io", "SteamFlow", "SteamFlow")
         .context("failed to resolve config directory")?;
@@ -80,7 +99,11 @@ pub async fn save_session(session: &SessionState) -> Result<()> {
 pub async fn load_launcher_config() -> Result<LauncherConfig> {
     let path = config_dir()?.join("config.json");
     if !path.exists() {
-        return Ok(LauncherConfig::default());
+        let mut config = LauncherConfig::default();
+        if let Some(detected) = detect_steam_path() {
+            config.steam_library_path = detected.to_string_lossy().to_string();
+        }
+        return Ok(config);
     }
 
     let raw = fs::read_to_string(&path)

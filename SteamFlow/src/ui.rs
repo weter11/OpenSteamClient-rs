@@ -3,7 +3,9 @@ use crate::config::{
 };
 use crate::install::{InstallPipeline, InstallStage, ProgressEvent};
 use crate::library::{build_game_library, scan_installed_app_paths};
-use crate::models::{DownloadProgress, DownloadProgressState, LibraryGame, SteamGuardReq};
+use crate::models::{
+    DownloadProgress, DownloadProgressState, LibraryGame, SteamGuardReq, UserProfile,
+};
 use crate::steam_client::SteamClient;
 use eframe::egui;
 use egui::{ColorImage, TextureHandle};
@@ -48,6 +50,7 @@ pub struct SteamLauncher {
     proton_source: ProtonSource,
     steam_protons: Vec<String>,
     custom_protons: Vec<String>,
+    user_profile: Option<UserProfile>,
 }
 
 impl SteamLauncher {
@@ -56,6 +59,9 @@ impl SteamLauncher {
         let authenticated = client.is_authenticated();
         let launcher_config = runtime.block_on(load_launcher_config()).unwrap_or_default();
         let (steam_protons, custom_protons) = scan_proton_runtimes();
+        let user_profile = runtime
+            .block_on(client.get_user_profile(library.len()))
+            .ok();
         Self {
             runtime,
             client,
@@ -88,6 +94,7 @@ impl SteamLauncher {
             proton_source: ProtonSource::Steam,
             steam_protons,
             custom_protons,
+            user_profile,
         }
     }
 
@@ -276,6 +283,13 @@ impl SteamLauncher {
         None
     }
 
+    fn refresh_user_profile(&mut self) {
+        self.user_profile = self
+            .runtime
+            .block_on(self.client.get_user_profile(self.library.len()))
+            .ok();
+    }
+
     fn refresh_library(&mut self) {
         let owned = match self.runtime.block_on(self.client.fetch_owned_games()) {
             Ok(games) => games,
@@ -292,6 +306,7 @@ impl SteamLauncher {
                     self.library = build_game_library(cached, installed).games;
                     self.status =
                         format!("OFFLINE MODE: loaded {} cached games", self.library.len());
+                    self.refresh_user_profile();
                     return;
                 }
 
@@ -310,6 +325,7 @@ impl SteamLauncher {
             .unwrap_or_default();
         self.library = build_game_library(owned, installed).games;
         self.status = format!("Library refreshed ({})", self.library.len());
+        self.refresh_user_profile();
     }
 
     fn handle_auth_submit(&mut self) {
@@ -509,6 +525,23 @@ impl eframe::App for SteamLauncher {
                 if self.needs_reauth {
                     self.auth_ui(ui);
                     return;
+                }
+
+                if let Some(profile) = &self.user_profile {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            let status_color = if profile.is_online {
+                                egui::Color32::GREEN
+                            } else {
+                                egui::Color32::RED
+                            };
+                            ui.colored_label(status_color, "●");
+                            ui.label(egui::RichText::new(&profile.account_name).strong());
+                        });
+                        ui.small(format!("Steam ID: {}", profile.steam_id));
+                        ui.label(format!("{} Games Owned", profile.game_count));
+                    });
+                    ui.separator();
                 }
 
                 if self.show_settings {
