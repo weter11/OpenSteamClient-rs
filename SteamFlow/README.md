@@ -3,28 +3,31 @@
 Rust prototype of a Steam launcher that uses `steam-vent` for protocol/auth transport and `egui` for desktop UI.
 
 ## Stack
-- `steam-vent` (`0.4.2`) for Steam protocol and login exchanges.
+- `steam-vent` (`0.4.2`) for Steam protocol and auth workflow.
 - `steam-vent-proto` (`=0.5.2`) for protobuf request/response types.
 - `egui` / `eframe` for desktop GUI.
 - `tokio` for async tasks and background downloads.
 - `keyvalues-serde` for VDF parsing.
 
-## Current behavior
+## Authentication flow (steam-vent 0.4.2)
+SteamFlow now follows the full auth sequence used by steam-vent's login pipeline:
 
-### Authentication flow (steam-vent 0.4.2)
-- Connects to CM endpoints resolved from Steam directory + fallback list.
-- Performs credential login with optional Steam Guard 2FA challenge.
-- Extracts a refresh token from the successful login response.
-- Exchanges that refresh token through a second logon request.
-- Persists session state in `~/.config/SteamFlow/session.json`.
-- Reuses persisted refresh token on subsequent launches.
+1. Discover CM endpoints via `ServerList::discover` (fallbacks to local endpoint list).
+2. Run `Authentication.GetPasswordRSAPublicKey` + `BeginAuthSessionViaCredentials` internally through `Connection::login`.
+3. Handle Steam Guard confirmations (`ConsoleAuthConfirmationHandler` + `DeviceConfirmationHandler`).
+4. Poll `Authentication.PollAuthSessionStatus` until tokens are issued.
+5. Perform client logon using the returned refresh token (steam-vent access-token login step).
+6. Persist `account_name` and refresh token (`access_token()` from session) to `~/.config/SteamFlow/session.json`.
+7. On next launch, call `Connection::access` with the persisted refresh token to restore the session.
 
-### Library
-- `fetch_owned_games()` via `Player.GetOwnedGames`.
+Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated Steam Guard prompts are reduced when Steam allows it.
+
+## Library
+- `fetch_owned_games()` via `Player.GetOwnedGames` service method.
 - Local install scan from `steamapps/libraryfolders.vdf` and `appmanifest_*.acf`.
 - Unified `GameLibrary` with per-game install status.
 
-### GUI
+## GUI
 - Sidebar game list.
 - "Show Installed Only" filter.
 - Selected-game details with cached cover art.
@@ -32,7 +35,7 @@ Rust prototype of a Steam launcher that uses `steam-vent` for protocol/auth tran
   - installed -> green `PLAY`
   - not installed -> blue `INSTALL`
 
-### Launch flow
+## Launch flow
 - Product metadata lookup through PICS.
 - Linux-first launch target selection, then Windows fallback (Proton path required).
 

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::io::{self, Write};
 use steamflow::config::load_session;
 use steamflow::library::{build_game_library, scan_installed_app_paths};
@@ -28,7 +28,8 @@ fn main() -> Result<()> {
         "SteamFlow",
         options,
         Box::new(move |_cc| Ok(Box::new(SteamLauncher::new(runtime, client, library.games)))),
-    )?;
+    )
+    .map_err(|err| anyhow!("failed to start SteamFlow UI: {err}"))?;
 
     Ok(())
 }

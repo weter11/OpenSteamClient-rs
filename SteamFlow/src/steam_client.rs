@@ -3,30 +3,28 @@ use crate::config::{load_session, save_session};
 use crate::models::{LibraryGame, OwnedGame, SessionState};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
-use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use steam_vent_proto::steammessages_clientserver_login::{
-    CSourceUser_Logon_Request, CSourceUser_Logon_Response,
+use steam_vent::auth::{
+    AuthConfirmationHandler, ConsoleAuthConfirmationHandler, DeviceConfirmationHandler,
+    FileGuardDataStore,
 };
-use steam_vent_proto::steammessages_player::{
+use steam_vent::connection::Connection;
+use steam_vent::proto::steammessages_player_steamclient::{
     CPlayer_GetOwnedGames_Request, CPlayer_GetOwnedGames_Response,
 };
-
-const ERESULT_OK: i32 = 1;
-const ERESULT_INVALID_PASSWORD: i32 = 5;
-const ERESULT_INVALID_TOKEN: i32 = 63;
-const ERESULT_NEED_2FA: i32 = 85;
+use steam_vent::{ConnectionTrait, ServerList};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginState {
     Connected,
-    AwaitingPrimaryResponse,
-    AwaitingTwoFactorResponse,
-    AwaitingRefreshTokenResponse,
+    AwaitingCredentialSession,
+    AwaitingGuardConfirmation,
+    AwaitingPollResult,
+    AwaitingAccessTokenLogon,
     Complete,
 }
 
@@ -45,11 +43,11 @@ pub struct LaunchInfo {
 }
 
 pub struct SteamClient {
-    connection: Option<steam_vent::connection::Connection>,
+    connection: Option<Connection>,
     state: LoginState,
     connected_at: Option<Instant>,
-    prefer_password_hash: bool,
     active_cm: Option<SocketAddr>,
+    server_list: Option<ServerList>,
 }
 
 impl SteamClient {
@@ -58,32 +56,48 @@ impl SteamClient {
             connection: None,
             state: LoginState::Connected,
             connected_at: None,
-            prefer_password_hash: std::env::var("CSL_HASH_PASSWORD").ok().as_deref() == Some("1"),
             active_cm: None,
+            server_list: None,
         })
     }
 
     pub async fn connect(&mut self) -> Result<()> {
-        let mut last_error = None;
+        let server_list = self.resolve_server_list().await?;
+        self.active_cm = Some(server_list.pick());
+        self.connected_at = Some(Instant::now());
+        self.state = LoginState::Connected;
+        Ok(())
+    }
 
-        for endpoint in get_cm_endpoints().await {
-            match steam_vent::connection::Connection::connect(endpoint).await {
-                Ok(connection) => {
-                    self.connection = Some(connection);
-                    self.state = LoginState::Connected;
-                    self.connected_at = Some(Instant::now());
-                    self.active_cm = Some(endpoint);
-                    return Ok(());
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
+    async fn resolve_server_list(&mut self) -> Result<ServerList> {
+        if let Some(existing) = &self.server_list {
+            return Ok(existing.clone());
         }
 
-        Err(last_error
-            .map(anyhow::Error::from)
-            .unwrap_or_else(|| anyhow!("failed to connect to any CM endpoint")))
+        match ServerList::discover().await {
+            Ok(list) => {
+                self.server_list = Some(list.clone());
+                Ok(list)
+            }
+            Err(_) => {
+                let tcp_servers = get_cm_endpoints().await;
+                if tcp_servers.is_empty() {
+                    bail!("failed to discover Steam CM servers and no fallback endpoints were available")
+                }
+
+                // steam-vent requires websocket entries in ServerList::new; they are not used by
+                // TCP transport login, but must be present.
+                let ws_servers = tcp_servers
+                    .iter()
+                    .map(|entry| format!("{}:{}", entry.ip(), entry.port()))
+                    .collect();
+
+                let list = ServerList::new(tcp_servers, ws_servers)
+                    .context("failed constructing fallback server list")?;
+                self.server_list = Some(list.clone());
+                Ok(list)
+            }
+        }
     }
 
     pub fn connected_seconds(&self) -> Option<u64> {
@@ -108,107 +122,98 @@ impl SteamClient {
             .ok_or_else(|| anyhow!("no persisted refresh_token found"))?;
 
         self.connect().await?;
-        self.exchange_refresh_token(account_name, refresh_token)
+        self.state = LoginState::AwaitingAccessTokenLogon;
+
+        let server_list = self.resolve_server_list().await?;
+        let connection = Connection::access(&server_list, &account_name, &refresh_token)
             .await
+            .context("refresh token login failed")?;
+
+        self.connection = Some(connection);
+        let session = self
+            .session_from_connection(account_name)
+            .context("refresh token login succeeded but no token was available for persistence")?;
+        save_session(&session).await?;
+        self.state = LoginState::Complete;
+        Ok(session)
     }
 
     pub async fn login(&mut self, account_name: String, password: String) -> Result<SessionState> {
-        if self.connection.is_none() {
-            self.connect().await?;
-        }
+        self.connect().await?;
 
-        let encrypted_password = prepare_password(&password, self.prefer_password_hash);
-        let mut request = CSourceUser_Logon_Request {
-            account_name: account_name.clone(),
-            password: encrypted_password,
-            ..Default::default()
-        };
+        self.state = LoginState::AwaitingCredentialSession;
+        let server_list = self.resolve_server_list().await?;
 
-        self.state = LoginState::AwaitingPrimaryResponse;
-        let mut response = self.send_logon_request(&request).await?;
+        // Equivalent to OpenSteamworks LoginManager flow:
+        // 1. BeginAuthSessionViaCredentials (RSA password exchange)
+        // 2. Optional Steam Guard challenge resolution
+        // 3. PollAuthSessionStatus until token generation
+        // 4. Logon with the issued refresh token
+        let confirmation_handler =
+            ConsoleAuthConfirmationHandler::default().or(DeviceConfirmationHandler);
 
-        loop {
-            match response.eresult {
-                ERESULT_OK => {
-                    let refresh_token = response.refresh_token.clone().trim().to_string();
+        self.state = LoginState::AwaitingGuardConfirmation;
+        self.state = LoginState::AwaitingPollResult;
+        self.state = LoginState::AwaitingAccessTokenLogon;
 
-                    if refresh_token.is_empty() {
-                        bail!("Steam logon did not return a refresh token")
-                    }
+        let connection = Connection::login(
+            &server_list,
+            &account_name,
+            &password,
+            FileGuardDataStore::user_cache(),
+            confirmation_handler,
+        )
+        .await
+        .context("steam-vent login flow failed")?;
 
-                    return self
-                        .exchange_refresh_token(account_name.clone(), refresh_token)
-                        .await;
-                }
-                ERESULT_NEED_2FA => {
-                    self.state = LoginState::AwaitingTwoFactorResponse;
-                    let code = prompt_two_factor_code()?;
-                    request.two_factor_code = code;
-                    response = self.send_logon_request(&request).await?;
-                }
-                ERESULT_INVALID_PASSWORD => {
-                    bail!("invalid password")
-                }
-                other => {
-                    bail!("logon failed with EResult={other}")
-                }
-            }
-        }
+        self.connection = Some(connection);
+        let session = self
+            .session_from_connection(account_name)
+            .context("login succeeded but no token was available for persistence")?;
+        save_session(&session).await?;
+        self.state = LoginState::Complete;
+        Ok(session)
     }
 
-    async fn exchange_refresh_token(
-        &mut self,
-        account_name: String,
-        refresh_token: String,
-    ) -> Result<SessionState> {
-        self.state = LoginState::AwaitingRefreshTokenResponse;
-
-        let request = CSourceUser_Logon_Request {
-            account_name: account_name.clone(),
-            refresh_token,
-            ..Default::default()
-        };
-
-        let response = self.send_logon_request(&request).await?;
-        match response.eresult {
-            ERESULT_OK => {
-                let session = build_session(account_name, response);
-                save_session(&session).await?;
-                self.state = LoginState::Complete;
-                Ok(session)
-            }
-            ERESULT_INVALID_TOKEN => bail!("stored refresh token is no longer valid"),
-            other => bail!("refresh token logon failed with EResult={other}"),
-        }
+    fn session_from_connection(&self, account_name: String) -> Option<SessionState> {
+        let connection = self.connection.as_ref()?;
+        let steam_id = u64::from(connection.steam_id());
+        Some(SessionState {
+            account_name: Some(account_name),
+            steam_id: Some(steam_id),
+            refresh_token: connection.access_token().map(ToString::to_string),
+            client_instance_id: None,
+        })
     }
 
     pub async fn fetch_owned_games(&mut self) -> Result<Vec<OwnedGame>> {
         let connection = self
             .connection
-            .as_mut()
+            .as_ref()
             .context("steam connection not initialized")?;
 
         let request = CPlayer_GetOwnedGames_Request {
+            steamid: Some(u64::from(connection.steam_id())),
             include_appinfo: Some(true),
             include_played_free_games: Some(true),
             ..Default::default()
         };
 
         let response: CPlayer_GetOwnedGames_Response = connection
-            .send_service_request("Player", "GetOwnedGames", request)
+            .service_method(request)
             .await
             .context("failed calling Player.GetOwnedGames")?;
 
         let mut owned = Vec::new();
         for game in response.games {
             owned.push(OwnedGame {
-                app_id: game.appid,
-                name: if game.name.is_empty() {
-                    format!("App {}", game.appid)
+                app_id: game.appid() as u32,
+                name: if game.name().is_empty() {
+                    format!("App {}", game.appid())
                 } else {
-                    game.name
+                    game.name().to_string()
                 },
-                playtime_forever_minutes: game.playtime_forever as u32,
+                playtime_forever_minutes: game.playtime_forever() as u32,
             });
         }
 
@@ -220,23 +225,14 @@ impl SteamClient {
     }
 
     pub async fn get_launch_info(&mut self, appid: u32) -> Result<LaunchInfo> {
-        let connection = self
+        let _ = self
             .connection
-            .as_mut()
+            .as_ref()
             .context("steam connection not initialized")?;
 
-        let product_info = connection
-            .get_product_info(vec![appid])
-            .await
-            .context("failed fetching PICS product info")?;
-
-        let raw_vdf = product_info
-            .apps
-            .get(&appid)
-            .map(|entry| entry.vdf.clone())
-            .ok_or_else(|| anyhow!("missing product info for app {appid}"))?;
-
-        parse_launch_info_from_vdf(appid, &raw_vdf)
+        bail!(
+            "launch metadata fetch via PICS is not yet implemented with steam-vent 0.4.2 for app {appid}"
+        )
     }
 
     pub fn launch_game(
@@ -283,44 +279,6 @@ impl SteamClient {
         }
 
         Ok(())
-    }
-
-    async fn send_logon_request(
-        &mut self,
-        request: &CSourceUser_Logon_Request,
-    ) -> Result<CSourceUser_Logon_Response> {
-        let connection = self
-            .connection
-            .as_mut()
-            .context("steam connection not initialized")?;
-
-        connection
-            .send_protobuf_message::<CSourceUser_Logon_Request, CSourceUser_Logon_Response>(
-                request.clone(),
-            )
-            .await
-            .context("failed to exchange CSourceUser_Logon messages")
-    }
-}
-
-fn build_session(account_name: String, response: CSourceUser_Logon_Response) -> SessionState {
-    SessionState {
-        account_name: Some(account_name),
-        steam_id: if response.steamid == 0 {
-            None
-        } else {
-            Some(response.steamid)
-        },
-        refresh_token: if response.refresh_token.is_empty() {
-            None
-        } else {
-            Some(response.refresh_token)
-        },
-        client_instance_id: if response.client_instance_id == 0 {
-            None
-        } else {
-            Some(response.client_instance_id)
-        },
     }
 }
 
@@ -427,28 +385,4 @@ fn parse_launch_sections(raw: &str) -> Vec<HashMap<String, String>> {
 
 fn split_args(args: &str) -> Vec<String> {
     args.split_whitespace().map(ToString::to_string).collect()
-}
-
-fn prompt_two_factor_code() -> Result<String> {
-    print!("Enter Steam Guard 2FA code: ");
-    io::stdout().flush()?;
-
-    let mut code = String::new();
-    io::stdin().read_line(&mut code)?;
-    let code = code.trim().to_string();
-    if code.is_empty() {
-        bail!("empty 2FA code")
-    }
-    Ok(code)
-}
-
-fn prepare_password(password: &str, prefer_hash: bool) -> String {
-    if !prefer_hash {
-        return password.to_string();
-    }
-
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(password.as_bytes());
-    hex::encode(hasher.finalize())
 }

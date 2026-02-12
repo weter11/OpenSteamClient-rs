@@ -97,8 +97,11 @@ fn steam_root() -> PathBuf {
 
     #[cfg(not(target_os = "windows"))]
     {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("~"))
+        directories::BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "~".to_string()))
+            })
             .join(".steam/steam")
     }
 }

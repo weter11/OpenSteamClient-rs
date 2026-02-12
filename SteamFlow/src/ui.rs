@@ -155,11 +155,17 @@ impl eframe::App for SteamLauncher {
                 ui.checkbox(&mut self.show_installed_only, "Show Installed Only");
                 ui.separator();
 
+                let visible_games: Vec<(u32, String)> = self
+                    .visible_games()
+                    .into_iter()
+                    .map(|g| (g.app_id, g.name.clone()))
+                    .collect();
+
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for game in self.visible_games() {
-                        let selected = self.selected_app == Some(game.app_id);
-                        if ui.selectable_label(selected, &game.name).clicked() {
-                            self.selected_app = Some(game.app_id);
+                    for (app_id, name) in &visible_games {
+                        let selected = self.selected_app == Some(*app_id);
+                        if ui.selectable_label(selected, name).clicked() {
+                            self.selected_app = Some(*app_id);
                         }
                     }
                 });
