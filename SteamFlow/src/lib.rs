@@ -1,3 +1,4 @@
+pub mod cloud_sync;
 pub mod cm_list;
 pub mod config;
 pub mod download_pipeline;
