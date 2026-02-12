@@ -10,14 +10,15 @@ use std::process::Command;
 use std::time::Instant;
 
 use steam_vent::auth::{
-    AuthConfirmationHandler, ConsoleAuthConfirmationHandler, DeviceConfirmationHandler,
-    FileGuardDataStore,
+    AuthConfirmationHandler, ConfirmationMethod, DeviceConfirmationHandler, FileGuardDataStore,
+    UserProvidedAuthConfirmationHandler,
 };
 use steam_vent::connection::Connection;
 use steam_vent::proto::steammessages_player_steamclient::{
     CPlayer_GetOwnedGames_Request, CPlayer_GetOwnedGames_Response,
 };
-use steam_vent::{ConnectionTrait, ServerList};
+use steam_vent::{ConnectionError, ConnectionTrait, ServerList};
+use tokio::io::{duplex, sink, AsyncWriteExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginState {
@@ -43,12 +44,26 @@ pub struct LaunchInfo {
     pub target: LaunchTarget,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardCodeKind {
+    Email,
+    Device,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmationPrompt {
+    pub method_type: String,
+    pub details: String,
+    pub code_kind: Option<GuardCodeKind>,
+}
+
 pub struct SteamClient {
     connection: Option<Connection>,
     state: LoginState,
     connected_at: Option<Instant>,
     active_cm: Option<SocketAddr>,
     server_list: Option<ServerList>,
+    pending_confirmations: Vec<ConfirmationPrompt>,
 }
 
 impl SteamClient {
@@ -59,7 +74,29 @@ impl SteamClient {
             connected_at: None,
             active_cm: None,
             server_list: None,
+            pending_confirmations: Vec::new(),
         })
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    pub fn pending_confirmations(&self) -> &[ConfirmationPrompt] {
+        &self.pending_confirmations
+    }
+
+    pub fn clear_pending_confirmations(&mut self) {
+        self.pending_confirmations.clear();
+    }
+
+    pub fn is_auth_error_text(message: &str) -> bool {
+        let msg = message.to_ascii_lowercase();
+        msg.contains("invalid access token")
+            || msg.contains("not logged on")
+            || msg.contains("apierror(notloggedon)")
+            || msg.contains("expired")
+            || msg.contains("session")
     }
 
     pub async fn connect(&mut self) -> Result<()> {
@@ -86,8 +123,6 @@ impl SteamClient {
                     bail!("failed to discover Steam CM servers and no fallback endpoints were available")
                 }
 
-                // steam-vent requires websocket entries in ServerList::new; they are not used by
-                // TCP transport login, but must be present.
                 let ws_servers = tcp_servers
                     .iter()
                     .map(|entry| format!("{}:{}", entry.ip(), entry.port()))
@@ -136,36 +171,64 @@ impl SteamClient {
             .context("refresh token login succeeded but no token was available for persistence")?;
         save_session(&session).await?;
         self.state = LoginState::Complete;
+        self.pending_confirmations.clear();
         Ok(session)
     }
 
-    pub async fn login(&mut self, account_name: String, password: String) -> Result<SessionState> {
+    pub async fn login(
+        &mut self,
+        account_name: String,
+        password: String,
+        guard_code: Option<String>,
+    ) -> Result<SessionState> {
         self.connect().await?;
 
         self.state = LoginState::AwaitingCredentialSession;
         let server_list = self.resolve_server_list().await?;
 
-        // Equivalent to OpenSteamworks LoginManager flow:
-        // 1. BeginAuthSessionViaCredentials (RSA password exchange)
-        // 2. Optional Steam Guard challenge resolution
-        // 3. PollAuthSessionStatus until token generation
-        // 4. Logon with the issued refresh token
-        let confirmation_handler =
-            ConsoleAuthConfirmationHandler::default().or(DeviceConfirmationHandler);
-
         self.state = LoginState::AwaitingGuardConfirmation;
         self.state = LoginState::AwaitingPollResult;
         self.state = LoginState::AwaitingAccessTokenLogon;
 
-        let connection = Connection::login(
-            &server_list,
-            &account_name,
-            &password,
-            FileGuardDataStore::user_cache(),
-            confirmation_handler,
-        )
-        .await
-        .context("steam-vent login flow failed")?;
+        let login_result = if let Some(code) = guard_code.filter(|v| !v.trim().is_empty()) {
+            let (mut writer, reader) = duplex(64);
+            writer
+                .write_all(format!("{}\n", code.trim()).as_bytes())
+                .await
+                .context("failed to prepare guard code input")?;
+            drop(writer);
+
+            let handler = UserProvidedAuthConfirmationHandler::new(reader, sink())
+                .or(DeviceConfirmationHandler);
+
+            Connection::login(
+                &server_list,
+                &account_name,
+                &password,
+                FileGuardDataStore::user_cache(),
+                handler,
+            )
+            .await
+        } else {
+            Connection::login(
+                &server_list,
+                &account_name,
+                &password,
+                FileGuardDataStore::user_cache(),
+                DeviceConfirmationHandler,
+            )
+            .await
+        };
+
+        let connection = match login_result {
+            Ok(connection) => connection,
+            Err(ConnectionError::UnsupportedConfirmationAction(methods)) => {
+                self.pending_confirmations =
+                    methods.iter().map(map_confirmation).collect::<Vec<_>>();
+                bail!("Steam Guard confirmation required")
+            }
+            Err(other) => return Err(anyhow!(other)).context("steam-vent login flow failed"),
+        };
 
         self.connection = Some(connection);
         let session = self
@@ -173,6 +236,7 @@ impl SteamClient {
             .context("login succeeded but no token was available for persistence")?;
         save_session(&session).await?;
         self.state = LoginState::Complete;
+        self.pending_confirmations.clear();
         Ok(session)
     }
 
@@ -280,6 +344,20 @@ impl SteamClient {
         }
 
         Ok(())
+    }
+}
+
+fn map_confirmation(method: &ConfirmationMethod) -> ConfirmationPrompt {
+    let code_kind = match method.confirmation_type() {
+        "email" => Some(GuardCodeKind::Email),
+        "device code" => Some(GuardCodeKind::Device),
+        _ => None,
+    };
+
+    ConfirmationPrompt {
+        method_type: method.confirmation_type().to_string(),
+        details: method.confirmation_details().to_string(),
+        code_kind,
     }
 }
 

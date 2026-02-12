@@ -1,4 +1,5 @@
 use crate::config::opensteam_image_cache_dir;
+use crate::library::{build_game_library, scan_installed_app_paths};
 use crate::models::LibraryGame;
 use crate::steam_client::{LaunchTarget, SteamClient};
 use eframe::egui;
@@ -21,11 +22,16 @@ pub struct SteamLauncher {
     show_installed_only: bool,
     proton_path_for_windows: String,
     status: String,
+    auth_username: String,
+    auth_password: String,
+    auth_guard_code: String,
+    needs_reauth: bool,
 }
 
 impl SteamLauncher {
     pub fn new(runtime: Runtime, client: SteamClient, library: Vec<LibraryGame>) -> Self {
         let (image_tx, image_rx) = mpsc::channel();
+        let authenticated = client.is_authenticated();
         Self {
             runtime,
             client,
@@ -37,7 +43,15 @@ impl SteamLauncher {
             selected_app: None,
             show_installed_only: false,
             proton_path_for_windows: String::new(),
-            status: "Ready".to_string(),
+            status: if authenticated {
+                "Ready".to_string()
+            } else {
+                "Login required".to_string()
+            },
+            auth_username: String::new(),
+            auth_password: String::new(),
+            auth_guard_code: String::new(),
+            needs_reauth: !authenticated,
         }
     }
 
@@ -110,6 +124,57 @@ impl SteamLauncher {
         });
     }
 
+    fn refresh_library(&mut self) {
+        let owned = match self.runtime.block_on(self.client.fetch_owned_games()) {
+            Ok(games) => games,
+            Err(err) => {
+                self.status = format!("Failed to refresh library: {err}");
+                if SteamClient::is_auth_error_text(&err.to_string()) {
+                    self.needs_reauth = true;
+                }
+                return;
+            }
+        };
+
+        let installed = self
+            .runtime
+            .block_on(scan_installed_app_paths())
+            .unwrap_or_default();
+        self.library = build_game_library(owned, installed).games;
+        self.status = format!("Library refreshed ({})", self.library.len());
+    }
+
+    fn handle_auth_submit(&mut self) {
+        if self.auth_username.trim().is_empty() || self.auth_password.trim().is_empty() {
+            self.status = "Enter username and password".to_string();
+            return;
+        }
+
+        let result = self.runtime.block_on(self.client.login(
+            self.auth_username.trim().to_string(),
+            self.auth_password.clone(),
+            if self.auth_guard_code.trim().is_empty() {
+                None
+            } else {
+                Some(self.auth_guard_code.trim().to_string())
+            },
+        ));
+
+        match result {
+            Ok(_) => {
+                self.needs_reauth = false;
+                self.auth_guard_code.clear();
+                self.client.clear_pending_confirmations();
+                self.status = "Login successful".to_string();
+                self.refresh_library();
+            }
+            Err(err) => {
+                self.status = format!("Login failed: {err}");
+                self.needs_reauth = true;
+            }
+        }
+    }
+
     fn handle_play_click(&mut self, game: &LibraryGame) {
         let launch_info = match self
             .runtime
@@ -118,6 +183,9 @@ impl SteamLauncher {
             Ok(info) => info,
             Err(err) => {
                 self.status = format!("Failed to get launch info: {err}");
+                if SteamClient::is_auth_error_text(&err.to_string()) {
+                    self.needs_reauth = true;
+                }
                 return;
             }
         };
@@ -136,6 +204,42 @@ impl SteamLauncher {
             }
         }
     }
+
+    fn auth_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Steam authentication");
+        ui.horizontal(|ui| {
+            ui.label("Account:");
+            ui.text_edit_singleline(&mut self.auth_username);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Password:");
+            ui.add(egui::TextEdit::singleline(&mut self.auth_password).password(true));
+        });
+
+        let prompts = self.client.pending_confirmations();
+        if !prompts.is_empty() {
+            ui.separator();
+            ui.label("Steam Guard confirmation methods required:");
+            for prompt in prompts {
+                let code_hint = match prompt.code_kind {
+                    Some(_) => " (code input supported)",
+                    None => "",
+                };
+                ui.label(format!(
+                    "- {}{}: {}",
+                    prompt.method_type, code_hint, prompt.details
+                ));
+            }
+            ui.horizontal(|ui| {
+                ui.label("Guard code (if required):");
+                ui.text_edit_singleline(&mut self.auth_guard_code);
+            });
+        }
+
+        if ui.button("Login / Re-authenticate").clicked() {
+            self.handle_auth_submit();
+        }
+    }
 }
 
 impl eframe::App for SteamLauncher {
@@ -146,6 +250,10 @@ impl eframe::App for SteamLauncher {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
                 ui.separator();
+                if ui.button("Refresh Library").clicked() {
+                    self.refresh_library();
+                }
+                ui.separator();
                 ui.label("Proton path (for Windows games):");
                 ui.text_edit_singleline(&mut self.proton_path_for_windows);
             });
@@ -155,6 +263,11 @@ impl eframe::App for SteamLauncher {
             .resizable(true)
             .default_width(280.0)
             .show(ctx, |ui| {
+                if self.needs_reauth {
+                    self.auth_ui(ui);
+                    return;
+                }
+
                 ui.heading("Games");
                 ui.checkbox(&mut self.show_installed_only, "Show Installed Only");
                 ui.separator();
@@ -176,6 +289,12 @@ impl eframe::App for SteamLauncher {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.needs_reauth {
+                ui.heading("Authentication required");
+                ui.label("Login from the left panel to restore your Steam session.");
+                return;
+            }
+
             if let Some(game) = self.selected_game().cloned() {
                 self.ensure_image_requested(game.app_id);
 

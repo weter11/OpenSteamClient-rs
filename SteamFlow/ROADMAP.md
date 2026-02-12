@@ -15,8 +15,8 @@
 
 ## Next milestones
 1. Keep credential + refresh-token auth as baseline; QR helper can be added later when steam-vent exposes a stable high-level helper.
-2. Surface available confirmation methods in the UI before prompting for guard input.
-3. Add robust token/session expiry handling and automatic re-auth fallback in UI state.
+2. Improve Steam Guard UX with confirmation-type specific UI hints (email/device/approval) and validation messaging.
+3. Expand robust token/session expiry handling and automatic re-auth fallback paths for all networked actions.
 4. Add install/download pipeline skeleton (`content manifest -> depot fetch -> install state`).
 5. Add per-game launch profiles (env vars, custom args, compat tool preset).
 6. Add settings view for Proton runtime and Steam library path discovery.

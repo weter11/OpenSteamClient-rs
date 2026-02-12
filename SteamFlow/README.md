@@ -14,7 +14,7 @@ SteamFlow now follows the full auth sequence used by steam-vent's login pipeline
 
 1. Discover CM endpoints via `ServerList::discover` (fallbacks to local endpoint list).
 2. Run `Authentication.GetPasswordRSAPublicKey` + `BeginAuthSessionViaCredentials` internally through `Connection::login`.
-3. Handle Steam Guard confirmations (`ConsoleAuthConfirmationHandler` + `DeviceConfirmationHandler`).
+3. Surface Steam Guard confirmation methods in the UI, then submit code/device confirmation through the login flow.
 4. Poll `Authentication.PollAuthSessionStatus` until tokens are issued.
 5. Perform client logon using the returned refresh token (steam-vent access-token login step).
 6. Persist `account_name` and refresh token (`access_token()` from session) to `~/.config/SteamFlow/session.json`.
@@ -29,8 +29,10 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 - Unified `GameLibrary` with per-game install status.
 
 ## GUI
-- Sidebar game list.
-- "Show Installed Only" filter.
+- Integrated authentication panel (account/password + optional Steam Guard code).
+- UI display of available confirmation methods before guard code entry.
+- Automatic re-auth fallback when token/session failures are detected in runtime actions.
+- Sidebar game list and "Show Installed Only" filter.
 - Steam CDN image download + on-disk cache (`./config/SteamFlow/images`) with egui texture loading.
 - Launch actions:
   - installed -> green `PLAY`
