@@ -1,3 +1,4 @@
+use crate::cloud_sync::{default_cloud_root, CloudClient};
 use crate::cm_list::get_cm_endpoints;
 use crate::config::{load_session, save_session};
 use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
@@ -58,6 +59,7 @@ pub struct ConfirmationPrompt {
     pub details: String,
 }
 
+#[derive(Clone)]
 pub struct SteamClient {
     connection: Option<Connection>,
     state: LoginState,
@@ -422,7 +424,25 @@ impl SteamClient {
             LaunchTarget::WindowsProton => proton_path,
         };
 
-        self.launch_game(app, &launch_info, chosen_proton_path)?;
+        let cloud_client = CloudClient::new(
+            self.connection
+                .as_ref()
+                .cloned()
+                .context("steam connection not initialized")?,
+        );
+        let local_root = default_cloud_root(cloud_client.steam_id(), app.app_id)?;
+
+        tracing::info!(appid = app.app_id, path = %local_root.display(), "Syncing Cloud...");
+        cloud_client.sync_down(app.app_id, &local_root).await?;
+
+        let mut child = self.spawn_game_process(app, &launch_info, chosen_proton_path)?;
+        child
+            .wait()
+            .context("failed waiting for game process exit")?;
+
+        cloud_client.sync_up(app.app_id, &local_root).await?;
+        tracing::info!(appid = app.app_id, "Upload Complete");
+
         Ok(launch_info)
     }
 
@@ -432,6 +452,16 @@ impl SteamClient {
         launch_info: &LaunchInfo,
         proton_path: Option<&str>,
     ) -> Result<()> {
+        self.spawn_game_process(app, launch_info, proton_path)?;
+        Ok(())
+    }
+
+    fn spawn_game_process(
+        &self,
+        app: &LibraryGame,
+        launch_info: &LaunchInfo,
+        proton_path: Option<&str>,
+    ) -> Result<std::process::Child> {
         let install_dir = PathBuf::from(
             app.install_path
                 .clone()
@@ -455,7 +485,7 @@ impl SteamClient {
                 };
                 cmd.env("LD_LIBRARY_PATH", new_ld);
 
-                cmd.spawn().context("failed to spawn native linux game")?;
+                return cmd.spawn().context("failed to spawn native linux game");
             }
             LaunchTarget::WindowsProton => {
                 let proton = proton_path
@@ -465,11 +495,9 @@ impl SteamClient {
                 let mut cmd = Command::new(proton);
                 cmd.arg("run").arg(&executable).args(args);
                 cmd.env("SteamAppId", app.app_id.to_string());
-                cmd.spawn().context("failed to spawn proton game")?;
+                return cmd.spawn().context("failed to spawn proton game");
             }
         }
-
-        Ok(())
     }
 }
 

@@ -2,12 +2,10 @@ use crate::config::opensteam_image_cache_dir;
 use crate::install::{InstallPipeline, InstallStage, ProgressEvent};
 use crate::library::{build_game_library, scan_installed_app_paths};
 use crate::models::{DownloadProgress, DownloadProgressState, LibraryGame, SteamGuardReq};
-use crate::steam_client::{LaunchTarget, SteamClient};
+use crate::steam_client::SteamClient;
 use eframe::egui;
 use egui::{ColorImage, TextureHandle};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tokio::runtime::Runtime;
 
@@ -35,6 +33,7 @@ pub struct SteamLauncher {
     download_receiver: Option<tokio::sync::mpsc::Receiver<DownloadProgress>>,
     active_download_appid: Option<u32>,
     live_download_progress: Option<DownloadProgress>,
+    play_result_rx: Option<Receiver<String>>,
 }
 
 impl SteamLauncher {
@@ -67,6 +66,7 @@ impl SteamLauncher {
             download_receiver: None,
             active_download_appid: None,
             live_download_progress: None,
+            play_result_rx: None,
         }
     }
 
@@ -208,6 +208,22 @@ impl SteamLauncher {
         }
     }
 
+    fn poll_play_result(&mut self) {
+        if let Some(rx) = &self.play_result_rx {
+            match rx.try_recv() {
+                Ok(message) => {
+                    self.status = message;
+                    self.play_result_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Play task disconnected".to_string();
+                    self.play_result_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn confirmation_validation_message(&self) -> Option<String> {
         let prompts = self.client.pending_confirmations();
         if prompts.is_empty() {
@@ -297,58 +313,26 @@ impl SteamLauncher {
     }
 
     fn handle_play_click(&mut self, game: &LibraryGame) {
-        let launch_info = match self
-            .runtime
-            .block_on(self.client.get_launch_info(game.app_id))
-        {
-            Ok(info) => info,
-            Err(err) => {
-                self.status = format!("Failed to get launch info: {err}");
-                if SteamClient::is_auth_error_text(&err.to_string()) {
-                    self.needs_reauth = true;
-                    self.client.invalidate_session();
-                }
-                return;
-            }
+        let proton_path = if self.proton_path_for_windows.trim().is_empty() {
+            None
+        } else {
+            Some(self.proton_path_for_windows.trim().to_string())
         };
 
-        let proton_path = match launch_info.target {
-            LaunchTarget::NativeLinux => None,
-            LaunchTarget::WindowsProton => Some(self.proton_path_for_windows.as_str()),
-        };
+        let game = game.clone();
+        let mut client = self.client.clone();
+        let (tx, rx) = mpsc::channel();
+        self.play_result_rx = Some(rx);
+        self.status = format!("Syncing Cloud... {}", game.name);
 
-        match self.client.launch_game(game, &launch_info, proton_path) {
-            Ok(_) => {
-                self.status = format!("Launched {} ({})", game.name, launch_info.app_id);
-            }
-            Err(err) => {
-                self.status = format!("Launch failed for {}: {err}", game.name);
-            }
-        }
-    }
-
-    fn launch_installed_game_simple(&mut self, game: &LibraryGame) -> anyhow::Result<()> {
-        let install_path = game
-            .install_path
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("install path is missing"))?;
-        let root = PathBuf::from(install_path);
-        let candidates = [
-            root.join("run.sh"),
-            root.join("start.sh"),
-            root.join("game.sh"),
-        ];
-
-        let game_exe = candidates
-            .iter()
-            .find(|p| p.exists())
-            .cloned()
-            .unwrap_or_else(|| root.join(game.name.replace(' ', "_")));
-
-        Command::new(&game_exe)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("failed to spawn {}: {e}", game_exe.display()))
+        self.runtime.spawn(async move {
+            let result = client
+                .play_game(&game, proton_path.as_deref())
+                .await
+                .map(|info| format!("Upload Complete - {} ({})", game.name, info.app_id))
+                .unwrap_or_else(|err| format!("Launch failed for {}: {err}", game.name));
+            let _ = tx.send(result);
+        });
     }
 
     fn auth_ui(&mut self, ui: &mut egui::Ui) {
@@ -414,6 +398,7 @@ impl eframe::App for SteamLauncher {
         self.poll_image_results(ctx);
         self.poll_download_progress();
         self.process_install_pipeline();
+        self.poll_play_result();
 
         egui::TopBottomPanel::top("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -536,9 +521,7 @@ impl eframe::App for SteamLauncher {
                     .min_size(egui::vec2(160.0, 42.0));
 
                     if ui.add(button).clicked() {
-                        if let Err(err) = self.launch_installed_game_simple(&game) {
-                            self.status = format!("Play failed for {}: {err}", game.name);
-                        }
+                        self.handle_play_click(&game);
                     }
                 } else {
                     let button = egui::Button::new(
