@@ -40,7 +40,7 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
   - not installed -> queue install/download pipeline skeleton
 
 ## Launch flow
-- Product metadata lookup through PICS.
+- Product metadata lookup through PICS (Implementation in `src/download_pipeline.rs` but integration in `SteamClient::get_launch_info` is still pending).
 - Linux-first launch target selection, then Windows fallback (Proton path required).
 
 ## Run
@@ -49,10 +49,11 @@ cargo run --manifest-path SteamFlow/Cargo.toml
 ```
 
 
-## Install/download pipeline skeleton
-- Added a four-phase pipeline model and implementation scaffolding:
-  1. Get Manifest ID (appinfo/PICS parsing)
-  2. Get Security Info (depot key + CDN servers/auth token)
-  3. Download/Decode Manifest (HTTP + protobuf payload parse)
-  4. Chunk Download Loop (download/decrypt/decompress/write)
-- `src/download_pipeline.rs` contains the phase logic and helper functions, while UI currently drives a safe staged skeleton in `src/install.rs`.
+## Install/download pipeline
+- Implemented a four-phase pipeline in `src/download_pipeline.rs`:
+  1. **Get Manifest ID**: PICS product info request + VDF parsing to find the correct depot and manifest GID for the target platform.
+  2. **Get Security Info**: Request depot decryption keys + CDN server list and auth tokens.
+  3. **Download/Decode Manifest**: Fetch manifest from CDN and decode the proprietary protobuf-based format (supporting raw, Gzip, and Xz).
+  4. **Chunk Download Loop**: Concurrent download of file chunks, followed by AES-256-CBC decryption and decompression.
+- The UI integration is currently minimal and drives a staged download into a temporary directory.
+
