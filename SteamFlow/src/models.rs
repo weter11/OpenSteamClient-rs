@@ -66,3 +66,19 @@ pub enum SteamGuardReq {
     DeviceCode,
     DeviceConfirmation,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadProgressState {
+    Queued,
+    Downloading,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub state: DownloadProgressState,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub current_file: String,
+}

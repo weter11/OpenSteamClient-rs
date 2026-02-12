@@ -1,11 +1,13 @@
 use crate::config::opensteam_image_cache_dir;
 use crate::install::{InstallPipeline, InstallStage, ProgressEvent};
 use crate::library::{build_game_library, scan_installed_app_paths};
-use crate::models::{LibraryGame, SteamGuardReq};
+use crate::models::{DownloadProgress, DownloadProgressState, LibraryGame, SteamGuardReq};
 use crate::steam_client::{LaunchTarget, SteamClient};
 use eframe::egui;
 use egui::{ColorImage, TextureHandle};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tokio::runtime::Runtime;
 
@@ -30,6 +32,9 @@ pub struct SteamLauncher {
     install_pipeline: InstallPipeline,
     install_log: Vec<String>,
     current_download_progress: Option<ProgressEvent>,
+    download_receiver: Option<tokio::sync::mpsc::Receiver<DownloadProgress>>,
+    active_download_appid: Option<u32>,
+    live_download_progress: Option<DownloadProgress>,
 }
 
 impl SteamLauncher {
@@ -59,6 +64,9 @@ impl SteamLauncher {
             install_pipeline: InstallPipeline::default(),
             install_log: Vec::new(),
             current_download_progress: None,
+            download_receiver: None,
+            active_download_appid: None,
+            live_download_progress: None,
         }
     }
 
@@ -129,6 +137,52 @@ impl SteamLauncher {
                 let _ = tx.send((appid, path.to_string_lossy().to_string()));
             }
         });
+    }
+
+    fn poll_download_progress(&mut self) {
+        let mut should_clear_receiver = false;
+
+        if let Some(rx) = &mut self.download_receiver {
+            while let Ok(progress) = rx.try_recv() {
+                self.live_download_progress = Some(progress.clone());
+                match progress.state {
+                    DownloadProgressState::Queued => {
+                        self.status = "Install queued".to_string();
+                    }
+                    DownloadProgressState::Downloading => {
+                        self.status = format!(
+                            "Downloading {}: {} / {} bytes",
+                            progress.current_file, progress.bytes_downloaded, progress.total_bytes
+                        );
+                    }
+                    DownloadProgressState::Completed => {
+                        self.status = "Install completed".to_string();
+                        if let Some(appid) = self.active_download_appid {
+                            for g in &mut self.library {
+                                if g.app_id == appid {
+                                    g.is_installed = true;
+                                    let install_dir = std::env::temp_dir()
+                                        .join("steamflow_downloads")
+                                        .join(appid.to_string());
+                                    g.install_path =
+                                        Some(install_dir.to_string_lossy().to_string());
+                                }
+                            }
+                        }
+                        should_clear_receiver = true;
+                    }
+                    DownloadProgressState::Failed => {
+                        self.status = format!("Install failed: {}", progress.current_file);
+                        should_clear_receiver = true;
+                    }
+                }
+            }
+        }
+
+        if should_clear_receiver {
+            self.download_receiver = None;
+            self.active_download_appid = None;
+        }
     }
 
     fn process_install_pipeline(&mut self) {
@@ -273,6 +327,30 @@ impl SteamLauncher {
         }
     }
 
+    fn launch_installed_game_simple(&mut self, game: &LibraryGame) -> anyhow::Result<()> {
+        let install_path = game
+            .install_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("install path is missing"))?;
+        let root = PathBuf::from(install_path);
+        let candidates = [
+            root.join("run.sh"),
+            root.join("start.sh"),
+            root.join("game.sh"),
+        ];
+
+        let game_exe = candidates
+            .iter()
+            .find(|p| p.exists())
+            .cloned()
+            .unwrap_or_else(|| root.join(game.name.replace(' ', "_")));
+
+        Command::new(&game_exe)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("failed to spawn {}: {e}", game_exe.display()))
+    }
+
     fn auth_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Steam authentication");
         ui.horizontal(|ui| {
@@ -334,6 +412,7 @@ impl SteamLauncher {
 impl eframe::App for SteamLauncher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_image_results(ctx);
+        self.poll_download_progress();
         self.process_install_pipeline();
 
         egui::TopBottomPanel::top("status").show(ctx, |ui| {
@@ -411,7 +490,25 @@ impl eframe::App for SteamLauncher {
                     ));
                 }
 
-                if let Some(progress) = &self.current_download_progress {
+                if let Some(progress) = &self.live_download_progress {
+                    let denom = if progress.total_bytes == 0 {
+                        1.0
+                    } else {
+                        progress.total_bytes as f32
+                    };
+                    let fraction = (progress.bytes_downloaded as f32 / denom).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .show_percentage()
+                            .text(format!(
+                                "Live install: {:?} - {} ({} / {} bytes)",
+                                progress.state,
+                                progress.current_file,
+                                progress.bytes_downloaded,
+                                progress.total_bytes
+                            )),
+                    );
+                } else if let Some(progress) = &self.current_download_progress {
                     if progress.total_bytes > 0 {
                         let fraction =
                             progress.bytes_downloaded as f32 / progress.total_bytes as f32;
@@ -439,7 +536,9 @@ impl eframe::App for SteamLauncher {
                     .min_size(egui::vec2(160.0, 42.0));
 
                     if ui.add(button).clicked() {
-                        self.handle_play_click(&game);
+                        if let Err(err) = self.launch_installed_game_simple(&game) {
+                            self.status = format!("Play failed for {}: {err}", game.name);
+                        }
                     }
                 } else {
                     let button = egui::Button::new(
@@ -452,8 +551,17 @@ impl eframe::App for SteamLauncher {
 
                     if ui.add(button).clicked() {
                         self.install_pipeline.enqueue(game.app_id);
-                        self.status =
-                            format!("Queued install pipeline skeleton for app {}", game.app_id);
+                        match self.client.install_game(game.app_id) {
+                            Ok(rx) => {
+                                self.download_receiver = Some(rx);
+                                self.active_download_appid = Some(game.app_id);
+                                self.status = format!("Started install for app {}", game.app_id);
+                            }
+                            Err(err) => {
+                                self.status =
+                                    format!("Failed to start install for {}: {err}", game.app_id);
+                            }
+                        }
                     }
                 }
             } else {

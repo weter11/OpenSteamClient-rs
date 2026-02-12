@@ -1,6 +1,9 @@
 use crate::cm_list::get_cm_endpoints;
 use crate::config::{load_session, save_session};
-use crate::models::{LibraryGame, OwnedGame, SessionState, SteamGuardReq};
+use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
+use crate::models::{
+    DownloadProgress, DownloadProgressState, LibraryGame, OwnedGame, SessionState, SteamGuardReq,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -19,6 +22,7 @@ use steam_vent::proto::steammessages_player_steamclient::{
 };
 use steam_vent::{ConnectionError, ConnectionTrait, ServerList};
 use tokio::io::{duplex, sink, AsyncWriteExt};
+use tokio::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginState {
@@ -247,6 +251,87 @@ impl SteamClient {
             refresh_token: connection.access_token().map(ToString::to_string),
             client_instance_id: None,
         })
+    }
+
+    pub fn install_game(&self, appid: u32) -> Result<Receiver<DownloadProgress>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .cloned()
+            .context("steam connection not initialized")?;
+
+        let install_dir = std::env::temp_dir()
+            .join("steamflow_downloads")
+            .join(appid.to_string());
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+
+        tokio::task::spawn(async move {
+            let _ = tx
+                .send(DownloadProgress {
+                    state: DownloadProgressState::Queued,
+                    bytes_downloaded: 0,
+                    total_bytes: 0,
+                    current_file: String::new(),
+                })
+                .await;
+
+            let plan = DepotDownloadPlan {
+                app_id: appid,
+                depot_id: 0,
+                manifest_id: 0,
+                platform: DepotPlatform::Linux,
+                language: "english".to_string(),
+            };
+
+            let _ = tx
+                .send(DownloadProgress {
+                    state: DownloadProgressState::Downloading,
+                    bytes_downloaded: 0,
+                    total_bytes: 0,
+                    current_file: "resolving manifest".to_string(),
+                })
+                .await;
+
+            let result = tokio::task::spawn_blocking(move || {
+                download_pipeline::execute_four_step_download(&connection, &plan, &install_dir)
+            })
+            .await;
+
+            match result {
+                Ok(Ok(())) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Completed,
+                            bytes_downloaded: 1,
+                            total_bytes: 1,
+                            current_file: "completed".to_string(),
+                        })
+                        .await;
+                }
+                Ok(Err(err)) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Failed,
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            current_file: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Failed,
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            current_file: format!("download task join failure: {err}"),
+                        })
+                        .await;
+                }
+            }
+        });
+
+        Ok(rx)
     }
 
     pub async fn fetch_owned_games(&mut self) -> Result<Vec<OwnedGame>> {
