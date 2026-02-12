@@ -38,5 +38,5 @@ section = "games"
 priority = "optional"
 depends = "$auto, libssl3"
 assets = [
-  ["../target/release/steamflow", "usr/bin/steamflow", "755"],
+    ["target/release/steamflow", "usr/bin/steamflow", "755"],
 ]
