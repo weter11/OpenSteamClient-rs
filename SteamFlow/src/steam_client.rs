@@ -17,6 +17,13 @@ use steam_vent::auth::{
     UserProvidedAuthConfirmationHandler,
 };
 use steam_vent::connection::Connection;
+<<<<<<< codex/delete-dotnet.yaml-and-add-rust-workflow-gwxppv
+use steam_vent::proto::steammessages_clientserver_appinfo::{
+    cmsg_client_picsproduct_info_request, CMsgClientPICSProductInfoRequest,
+    CMsgClientPICSProductInfoResponse,
+};
+=======
+>>>>>>> c#-remake
 use steam_vent::proto::steammessages_player_steamclient::{
     CPlayer_GetOwnedGames_Request, CPlayer_GetOwnedGames_Response,
 };
@@ -373,14 +380,47 @@ impl SteamClient {
     }
 
     pub async fn get_launch_info(&mut self, appid: u32) -> Result<LaunchInfo> {
+<<<<<<< codex/delete-dotnet.yaml-and-add-rust-workflow-gwxppv
+        let connection = self
+=======
         let _ = self
+>>>>>>> c#-remake
             .connection
             .as_ref()
             .context("steam connection not initialized")?;
 
+<<<<<<< codex/delete-dotnet.yaml-and-add-rust-workflow-gwxppv
+        let mut request = CMsgClientPICSProductInfoRequest::new();
+        request
+            .apps
+            .push(cmsg_client_picsproduct_info_request::AppInfo {
+                appid: Some(appid),
+                ..Default::default()
+            });
+
+        let response: CMsgClientPICSProductInfoResponse = connection
+            .job(request)
+            .await
+            .context("failed requesting appinfo product info for launch metadata")?;
+
+        let app = response
+            .apps
+            .iter()
+            .find(|entry| entry.appid() == appid)
+            .ok_or_else(|| anyhow!("missing appinfo payload for app {appid}"))?;
+
+        let raw_vdf = String::from_utf8_lossy(app.buffer()).to_string();
+        if raw_vdf.trim().is_empty() {
+            bail!("empty appinfo payload returned for app {appid}")
+        }
+
+        parse_launch_info_from_vdf(appid, &raw_vdf)
+            .context("failed to parse launch metadata from PICS appinfo")
+=======
         bail!(
             "launch metadata fetch via PICS is not yet implemented with steam-vent 0.4.2 for app {appid}"
         )
+>>>>>>> c#-remake
     }
 
     pub fn launch_game(
