@@ -1,6 +1,6 @@
 use crate::cm_list::get_cm_endpoints;
 use crate::config::{load_session, save_session};
-use crate::models::{LibraryGame, OwnedGame, SessionState};
+use crate::models::{LibraryGame, OwnedGame, SessionState, SteamGuardReq};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -44,17 +44,10 @@ pub struct LaunchInfo {
     pub target: LaunchTarget,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuardCodeKind {
-    Email,
-    Device,
-}
-
 #[derive(Debug, Clone)]
 pub struct ConfirmationPrompt {
-    pub method_type: String,
+    pub requirement: SteamGuardReq,
     pub details: String,
-    pub code_kind: Option<GuardCodeKind>,
 }
 
 pub struct SteamClient {
@@ -353,16 +346,19 @@ impl SteamClient {
 }
 
 fn map_confirmation(method: &ConfirmationMethod) -> ConfirmationPrompt {
-    let code_kind = match method.confirmation_type() {
-        "email" => Some(GuardCodeKind::Email),
-        "device code" => Some(GuardCodeKind::Device),
-        _ => None,
+    let details = method.confirmation_details().to_string();
+    let requirement = match method.confirmation_type() {
+        "email" => SteamGuardReq::EmailCode {
+            domain_hint: details.clone(),
+        },
+        "device code" => SteamGuardReq::DeviceCode,
+        "device confirmation" => SteamGuardReq::DeviceConfirmation,
+        _ => SteamGuardReq::DeviceConfirmation,
     };
 
     ConfirmationPrompt {
-        method_type: method.confirmation_type().to_string(),
-        details: method.confirmation_details().to_string(),
-        code_kind,
+        requirement,
+        details,
     }
 }
 

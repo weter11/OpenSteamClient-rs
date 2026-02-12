@@ -1,7 +1,7 @@
 use crate::config::opensteam_image_cache_dir;
 use crate::install::{InstallPipeline, InstallStage};
 use crate::library::{build_game_library, scan_installed_app_paths};
-use crate::models::LibraryGame;
+use crate::models::{LibraryGame, SteamGuardReq};
 use crate::steam_client::{LaunchTarget, SteamClient};
 use eframe::egui;
 use egui::{ColorImage, TextureHandle};
@@ -150,10 +150,12 @@ impl SteamLauncher {
             return None;
         }
 
-        let requires_code = prompts.iter().any(|p| p.code_kind.is_some());
-        let has_approval = prompts
-            .iter()
-            .any(|p| p.method_type.contains("confirmation") || p.code_kind.is_none());
+        let requires_code = prompts.iter().any(|p| {
+            matches!(
+                p.requirement,
+                SteamGuardReq::EmailCode { .. } | SteamGuardReq::DeviceCode
+            )
+        });
 
         if requires_code && self.auth_guard_code.trim().is_empty() {
             return Some(
@@ -161,7 +163,10 @@ impl SteamLauncher {
             );
         }
 
-        if has_approval {
+        if prompts
+            .iter()
+            .any(|p| matches!(p.requirement, SteamGuardReq::DeviceConfirmation))
+        {
             return Some(
                 "Approve this login in Steam Mobile if prompted, then retry login.".to_string(),
             );
@@ -272,25 +277,42 @@ impl SteamLauncher {
         let prompts = self.client.pending_confirmations();
         if !prompts.is_empty() {
             ui.separator();
-            ui.label("Steam Guard confirmation methods required:");
+            ui.label("Steam Guard confirmation required:");
+
+            let mut show_code_input = false;
             for prompt in prompts {
-                let hint = match prompt.code_kind {
-                    Some(crate::steam_client::GuardCodeKind::Email) => "enter email code",
-                    Some(crate::steam_client::GuardCodeKind::Device) => "enter device code",
-                    None if prompt.method_type.contains("confirmation") => {
-                        "approve in Steam Mobile"
+                match &prompt.requirement {
+                    SteamGuardReq::EmailCode { domain_hint } => {
+                        show_code_input = true;
+                        let hint = if domain_hint.trim().is_empty() {
+                            "your email".to_string()
+                        } else {
+                            domain_hint.clone()
+                        };
+                        ui.label(format!("Email code required (sent to {hint})."));
                     }
-                    None => "no direct code input",
-                };
-                ui.label(format!(
-                    "- {} [{}]: {}",
-                    prompt.method_type, hint, prompt.details
-                ));
+                    SteamGuardReq::DeviceCode => {
+                        show_code_input = true;
+                        ui.label("Steam Guard device code required from your authenticator.");
+                    }
+                    SteamGuardReq::DeviceConfirmation => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new());
+                            ui.label("Approve this sign-in on your phone in Steam Mobile.");
+                        });
+                    }
+                }
+                if !prompt.details.trim().is_empty() {
+                    ui.small(format!("Details: {}", prompt.details));
+                }
             }
-            ui.horizontal(|ui| {
-                ui.label("Guard code (if required):");
-                ui.text_edit_singleline(&mut self.auth_guard_code);
-            });
+
+            if show_code_input {
+                ui.horizontal(|ui| {
+                    ui.label("Guard code:");
+                    ui.text_edit_singleline(&mut self.auth_guard_code);
+                });
+            }
         }
 
         if ui.button("Login / Re-authenticate").clicked() {

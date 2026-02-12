@@ -59,3 +59,10 @@ pub enum LibraryFilter {
     All,
     Installed,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteamGuardReq {
+    EmailCode { domain_hint: String },
+    DeviceCode,
+    DeviceConfirmation,
+}
