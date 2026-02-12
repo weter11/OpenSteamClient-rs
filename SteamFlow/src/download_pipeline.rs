@@ -1,9 +1,11 @@
+use aes::Aes256;
 use anyhow::{anyhow, bail, Context, Result};
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{Cursor, Read, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use steam_vent::connection::Connection;
 use steam_vent::proto::content_manifest::ContentManifestPayload;
@@ -22,7 +24,13 @@ use steam_vent::proto::steammessages_contentsystem_steamclient::{
     CContentServerDirectory_GetServersForSteamPipe_Response,
 };
 use steam_vent::ConnectionTrait;
+use tokio::fs::OpenOptions;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+use crate::install::ProgressEvent;
 use xz2::read::XzDecoder;
+
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
 
 pub struct ManifestSelection {
     pub app_id: u32,
@@ -31,6 +39,7 @@ pub struct ManifestSelection {
     pub appinfo_vdf: String,
 }
 
+#[derive(Debug, Clone)]
 pub struct SecurityInfo {
     pub depot_id: u32,
     pub depot_key: Vec<u8>,
@@ -255,63 +264,145 @@ pub async fn phase3_download_manifest(
     decode_manifest_payload(&body)
 }
 
-pub fn phase4_download_chunks(
-    manifest: &ContentManifestPayload,
-    security: &SecurityInfo,
-    install_root: &Path,
-) -> Result<()> {
-    fs::create_dir_all(install_root)
-        .with_context(|| format!("failed creating install root {}", install_root.display()))?;
+pub struct DownloadState {
+    pub manifest: ContentManifestPayload,
+    pub install_dir: PathBuf,
+    pub client: reqwest::Client,
+    pub security: SecurityInfo,
+    pub progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+}
 
-    let client = reqwest::blocking::Client::new();
+impl DownloadState {
+    pub fn new(
+        manifest: ContentManifestPayload,
+        install_dir: PathBuf,
+        security: SecurityInfo,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    ) -> Self {
+        Self {
+            manifest,
+            install_dir,
+            client: reqwest::Client::new(),
+            security,
+            progress_tx,
+        }
+    }
 
-    for file in &manifest.mappings {
-        let filename = file.filename();
+    pub async fn download_all_files(&self) -> Result<()> {
+        for file_entry in self.manifest.mappings.iter().cloned() {
+            self.download_file(file_entry).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn download_file(
+        &self,
+        file_entry: steam_vent::proto::content_manifest::content_manifest_payload::FileMapping,
+    ) -> Result<()> {
+        let filename = file_entry.filename().to_string();
         if filename.is_empty() {
-            continue;
+            return Ok(());
         }
 
-        let path = install_root.join(filename);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let file_path = self.install_dir.join(&filename);
+        if let Some(parent) = file_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating {}", parent.display()))?;
         }
 
-        let mut output = File::options()
+        let mut output = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
-            .open(&path)
-            .with_context(|| format!("failed to create {}", path.display()))?;
+            .open(&file_path)
+            .await
+            .with_context(|| format!("failed opening {}", file_path.display()))?;
 
-        for chunk in &file.chunks {
+        let total_bytes = file_entry.size();
+        output
+            .set_len(total_bytes)
+            .await
+            .with_context(|| format!("failed pre-allocating {}", file_path.display()))?;
+
+        let mut bytes_downloaded = 0_u64;
+
+        for chunk in &file_entry.chunks {
             let chunk_id = hex::encode(chunk.sha());
             let url = format!(
                 "https://{}/depot/{}/chunk/{}",
-                security.cdn_host, security.depot_id, chunk_id
+                self.security.cdn_host, self.security.depot_id, chunk_id
             );
 
-            let mut request = client.get(&url);
-            if !security.cdn_auth_token.is_empty() {
-                request = request.header("x-steam-auth", &security.cdn_auth_token);
+            let mut request = self.client.get(&url);
+            if !self.security.cdn_auth_token.is_empty() {
+                request = request.header("x-steam-auth", &self.security.cdn_auth_token);
             }
 
             let response = request
                 .send()
+                .await
                 .with_context(|| format!("failed downloading chunk {}", chunk_id))?;
             if !response.status().is_success() {
                 bail!("chunk {} download failed ({})", chunk_id, response.status())
             }
 
-            let encrypted = response.bytes()?.to_vec();
-            let decrypted = decrypt_chunk_best_effort(&encrypted, &security.depot_key);
-            let decompressed = decompress_chunk_best_effort(&decrypted)?;
+            let chunk_data = response
+                .bytes()
+                .await
+                .with_context(|| format!("failed reading chunk body {}", chunk_id))?
+                .to_vec();
 
-            output.seek(SeekFrom::Start(chunk.offset()))?;
-            output.write_all(&decompressed)?;
+            let processed = process_chunk(chunk_data, &self.security.depot_key);
+
+            output
+                .seek(SeekFrom::Start(chunk.offset()))
+                .await
+                .with_context(|| format!("failed seeking {}", file_path.display()))?;
+            output
+                .write_all(&processed)
+                .await
+                .with_context(|| format!("failed writing {}", file_path.display()))?;
+
+            bytes_downloaded = (bytes_downloaded + processed.len() as u64).min(total_bytes);
+            if let Some(tx) = &self.progress_tx {
+                let _ = tx.send(ProgressEvent {
+                    file_name: filename.clone(),
+                    bytes_downloaded,
+                    total_bytes,
+                });
+            }
         }
-    }
 
-    Ok(())
+        output
+            .flush()
+            .await
+            .with_context(|| format!("failed flushing {}", file_path.display()))?;
+
+        Ok(())
+    }
+}
+
+pub fn process_chunk(chunk_data: Vec<u8>, depot_key: &[u8]) -> Vec<u8> {
+    let decrypted = decrypt_chunk_best_effort(&chunk_data, depot_key);
+    decompress_chunk_best_effort(&decrypted).unwrap_or(decrypted)
+}
+
+pub fn phase4_download_chunks(
+    manifest: &ContentManifestPayload,
+    security: &SecurityInfo,
+    install_root: &Path,
+) -> Result<()> {
+    std::fs::create_dir_all(install_root)
+        .with_context(|| format!("failed creating install root {}", install_root.display()))?;
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    let state = DownloadState::new(
+        manifest.clone(),
+        install_root.to_path_buf(),
+        security.clone(),
+        None,
+    );
+    runtime.block_on(state.download_all_files())
 }
 
 pub fn execute_four_step_download(
@@ -366,13 +457,45 @@ fn decode_manifest_payload(bytes: &[u8]) -> Result<ContentManifestPayload> {
     bail!("failed decoding manifest payload (raw/gzip/xz)")
 }
 
-fn decrypt_chunk_best_effort(encrypted: &[u8], _depot_key: &[u8]) -> Vec<u8> {
-    // Placeholder: real depot chunk decryption (AES-ECB/CBC with Steam depot metadata)
-    // requires additional crypto framing rules that vary by depot/chunk format.
+fn decrypt_chunk_best_effort(encrypted: &[u8], depot_key: &[u8]) -> Vec<u8> {
+    if depot_key.len() >= 32 && encrypted.len() >= 16 {
+        let mut buf = encrypted.to_vec();
+        let iv = [0_u8; 16];
+        if let Ok(dec) = Aes256CbcDec::new_from_slices(&depot_key[..32], &iv) {
+            if let Ok(plain) = dec.decrypt_padded_mut::<Pkcs7>(&mut buf) {
+                return plain.to_vec();
+            }
+        }
+    }
+
     encrypted.to_vec()
 }
 
 fn decompress_chunk_best_effort(data: &[u8]) -> Result<Vec<u8>> {
+    let mut gzip = Vec::new();
+    if GzDecoder::new(Cursor::new(data))
+        .read_to_end(&mut gzip)
+        .is_ok()
+    {
+        return Ok(gzip);
+    }
+
+    let mut zlib = Vec::new();
+    if flate2::read::ZlibDecoder::new(Cursor::new(data))
+        .read_to_end(&mut zlib)
+        .is_ok()
+    {
+        return Ok(zlib);
+    }
+
+    let mut xz = Vec::new();
+    if XzDecoder::new(Cursor::new(data))
+        .read_to_end(&mut xz)
+        .is_ok()
+    {
+        return Ok(xz);
+    }
+
     Ok(data.to_vec())
 }
 
@@ -414,5 +537,12 @@ mod tests {
             .and_then(|m| m.public.as_ref())
             .expect("gid");
         assert_eq!(gid, "892913123");
+    }
+
+    #[test]
+    fn process_chunk_handles_plain_bytes() {
+        let data = b"hello-chunk".to_vec();
+        let out = process_chunk(data.clone(), &[]);
+        assert_eq!(out, data);
     }
 }

@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallStage {
     GetManifestId,
@@ -25,9 +27,29 @@ pub struct InstallEvent {
     pub message: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
+pub struct ProgressEvent {
+    pub file_name: String,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug)]
 pub struct InstallPipeline {
     queue: VecDeque<InstallJob>,
+    progress_tx: UnboundedSender<ProgressEvent>,
+    progress_rx: UnboundedReceiver<ProgressEvent>,
+}
+
+impl Default for InstallPipeline {
+    fn default() -> Self {
+        let (progress_tx, progress_rx) = unbounded_channel();
+        Self {
+            queue: VecDeque::new(),
+            progress_tx,
+            progress_rx,
+        }
+    }
 }
 
 impl InstallPipeline {
@@ -50,6 +72,22 @@ impl InstallPipeline {
 
     pub fn jobs(&self) -> &VecDeque<InstallJob> {
         &self.queue
+    }
+
+    pub fn progress_sender(&self) -> UnboundedSender<ProgressEvent> {
+        self.progress_tx.clone()
+    }
+
+    pub fn report_progress(&self, event: ProgressEvent) {
+        let _ = self.progress_tx.send(event);
+    }
+
+    pub fn take_progress_events(&mut self) -> Vec<ProgressEvent> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.progress_rx.try_recv() {
+            out.push(event);
+        }
+        out
     }
 
     pub fn tick(&mut self) -> Vec<InstallEvent> {
@@ -122,5 +160,19 @@ mod tests {
 
         let fourth = pipeline.tick();
         assert_eq!(fourth[0].stage, InstallStage::Complete);
+    }
+
+    #[test]
+    fn progress_events_round_trip() {
+        let mut pipeline = InstallPipeline::default();
+        pipeline.report_progress(ProgressEvent {
+            file_name: "test.bin".to_string(),
+            bytes_downloaded: 100,
+            total_bytes: 400,
+        });
+
+        let events = pipeline.take_progress_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].file_name, "test.bin");
     }
 }

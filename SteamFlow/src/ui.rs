@@ -1,5 +1,5 @@
 use crate::config::opensteam_image_cache_dir;
-use crate::install::{InstallPipeline, InstallStage};
+use crate::install::{InstallPipeline, InstallStage, ProgressEvent};
 use crate::library::{build_game_library, scan_installed_app_paths};
 use crate::models::{LibraryGame, SteamGuardReq};
 use crate::steam_client::{LaunchTarget, SteamClient};
@@ -29,6 +29,7 @@ pub struct SteamLauncher {
     needs_reauth: bool,
     install_pipeline: InstallPipeline,
     install_log: Vec<String>,
+    current_download_progress: Option<ProgressEvent>,
 }
 
 impl SteamLauncher {
@@ -57,6 +58,7 @@ impl SteamLauncher {
             needs_reauth: !authenticated,
             install_pipeline: InstallPipeline::default(),
             install_log: Vec::new(),
+            current_download_progress: None,
         }
     }
 
@@ -136,6 +138,14 @@ impl SteamLauncher {
                 event.app_id, event.stage, event.message
             ));
             self.status = format!("Install pipeline: App {} {:?}", event.app_id, event.stage);
+        }
+
+        for progress in self.install_pipeline.take_progress_events() {
+            self.current_download_progress = Some(progress.clone());
+            self.status = format!(
+                "Downloading {}: {} / {} bytes",
+                progress.file_name, progress.bytes_downloaded, progress.total_bytes
+            );
         }
 
         if self.install_log.len() > 8 {
@@ -399,6 +409,23 @@ impl eframe::App for SteamLauncher {
                         "Install pipeline stage: {:?} ({}%)",
                         job.stage, job.progress_percent
                     ));
+                }
+
+                if let Some(progress) = &self.current_download_progress {
+                    if progress.total_bytes > 0 {
+                        let fraction =
+                            progress.bytes_downloaded as f32 / progress.total_bytes as f32;
+                        ui.add(
+                            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                .show_percentage()
+                                .text(format!(
+                                    "{} ({} / {} bytes)",
+                                    progress.file_name,
+                                    progress.bytes_downloaded,
+                                    progress.total_bytes
+                                )),
+                        );
+                    }
                 }
 
                 ui.add_space(12.0);

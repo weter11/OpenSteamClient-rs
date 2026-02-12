@@ -3855,7 +3855,9 @@ dependencies = [
 name = "steamflow"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
+ "cbc",
  "directories 5.0.1",
  "eframe",
  "egui",
