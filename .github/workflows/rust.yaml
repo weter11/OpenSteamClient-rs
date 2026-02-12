@@ -29,8 +29,18 @@ jobs:
             libxkbcommon-dev \
             libasound2-dev \
             libudev-dev \
+<<<<<<< codex/delete-dotnet.yaml-and-add-rust-workflow-gwxppv
             libwayland-dev \
             libgtk-3-dev
+=======
+            libpulse-dev \
+            libdbus-1-dev \
+            libwayland-dev \
+            libgtk-3-dev 
+            libegl1-mesa-dev \
+            libgles2-mesa-dev
+            
+>>>>>>> c#-remake
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

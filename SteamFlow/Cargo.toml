@@ -38,5 +38,9 @@ section = "games"
 priority = "optional"
 depends = "$auto, libssl3"
 assets = [
+<<<<<<< codex/delete-dotnet.yaml-and-add-rust-workflow-gwxppv
   ["../target/release/steamflow", "usr/bin/steamflow", "755"],
+=======
+    ["target/release/steamflow", "usr/bin/steamflow", "755"],
+>>>>>>> c#-remake
 ]
