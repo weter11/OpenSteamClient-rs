@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionState {
+    pub account_name: Option<String>,
     pub steam_id: Option<u64>,
     pub refresh_token: Option<String>,
     pub client_instance_id: Option<u64>,
@@ -57,4 +58,27 @@ pub struct GameLibrary {
 pub enum LibraryFilter {
     All,
     Installed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteamGuardReq {
+    EmailCode { domain_hint: String },
+    DeviceCode,
+    DeviceConfirmation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadProgressState {
+    Queued,
+    Downloading,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub state: DownloadProgressState,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub current_file: String,
 }
