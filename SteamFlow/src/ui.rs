@@ -90,19 +90,23 @@ impl SteamLauncher {
             }
 
             let path = cache_dir.join(format!("{appid}_library_600x900.jpg"));
-            if !path.exists() {
+            if tokio::fs::metadata(&path).await.is_err() {
                 let url = format!(
                     "https://steamcdn-a.akamaihd.net/steam/apps/{appid}/library_600x900.jpg"
                 );
 
                 if let Ok(response) = reqwest::get(url).await {
-                    if let Ok(bytes) = response.bytes().await {
-                        let _ = tokio::fs::write(&path, bytes).await;
+                    if response.status().is_success() {
+                        if let Ok(bytes) = response.bytes().await {
+                            let _ = tokio::fs::write(&path, bytes).await;
+                        }
                     }
                 }
             }
 
-            let _ = tx.send((appid, path.to_string_lossy().to_string()));
+            if tokio::fs::metadata(&path).await.is_ok() {
+                let _ = tx.send((appid, path.to_string_lossy().to_string()));
+            }
         });
     }
 

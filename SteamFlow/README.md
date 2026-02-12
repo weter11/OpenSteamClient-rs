@@ -25,12 +25,13 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 ## Library
 - `fetch_owned_games()` via `Player.GetOwnedGames` service method.
 - Local install scan from `steamapps/libraryfolders.vdf` and `appmanifest_*.acf`.
+- VDF parsing now uses `keyvalues-serde` models (no line-based fallback parsing).
 - Unified `GameLibrary` with per-game install status.
 
 ## GUI
 - Sidebar game list.
 - "Show Installed Only" filter.
-- Selected-game details with cached cover art.
+- Steam CDN image download + on-disk cache (`./config/SteamFlow/images`) with egui texture loading.
 - Launch actions:
   - installed -> green `PLAY`
   - not installed -> blue `INSTALL`

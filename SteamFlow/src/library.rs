@@ -128,7 +128,7 @@ pub async fn parse_library_folders(path: PathBuf) -> Result<Vec<PathBuf>> {
         .with_context(|| format!("failed reading {}", path.display()))?;
 
     let parsed = keyvalues_serde::from_str::<LibraryFoldersFile>(&raw)
-        .or_else(|_| parse_library_folders_fallback(&raw))?;
+        .context("failed to parse libraryfolders.vdf with keyvalues-serde")?;
 
     let mut libraries = Vec::new();
     for (key, value) in parsed.libraryfolders {
@@ -150,75 +150,25 @@ pub async fn parse_library_folders(path: PathBuf) -> Result<Vec<PathBuf>> {
     Ok(libraries)
 }
 
-fn parse_library_folders_fallback(raw: &str) -> Result<LibraryFoldersFile> {
-    let mut out = HashMap::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if !line.contains('"') {
-            continue;
-        }
-
-        let tokens: Vec<&str> = line.split('"').collect();
-        if tokens.len() < 4 {
-            continue;
-        }
-        let key = tokens[1].to_string();
-        let value = tokens[3].to_string();
-
-        if key.chars().all(|ch| ch.is_ascii_digit()) && value.contains('/') {
-            out.insert(key, LibraryFolderRecord::LegacyPath(value));
-        }
-    }
-
-    Ok(LibraryFoldersFile {
-        libraryfolders: out,
-    })
-}
-
 async fn parse_app_manifest_install_path(path: &Path) -> Result<Option<(u32, PathBuf)>> {
     let raw = fs::read_to_string(path)
         .await
         .with_context(|| format!("failed reading {}", path.display()))?;
 
-    if let Ok(parsed) = keyvalues_serde::from_str::<AppManifestFile>(&raw) {
-        let app_id = match parsed.app_state.appid.parse::<u32>() {
-            Ok(v) => v,
-            Err(_) => return Ok(None),
-        };
+    let parsed = keyvalues_serde::from_str::<AppManifestFile>(&raw)
+        .with_context(|| format!("failed to parse app manifest {}", path.display()))?;
 
-        let install_dir = path
-            .parent()
-            .map(|p| p.join("common").join(parsed.app_state.installdir))
-            .unwrap_or_default();
+    let app_id = match parsed.app_state.appid.parse::<u32>() {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
 
-        return Ok(Some((app_id, install_dir)));
-    }
+    let install_dir = path
+        .parent()
+        .map(|p| p.join("common").join(parsed.app_state.installdir))
+        .unwrap_or_default();
 
-    let mut app_id = None;
-    let mut install_dir = None;
-
-    for line in raw.lines() {
-        let tokens: Vec<&str> = line.trim().split('"').collect();
-        if tokens.len() < 4 {
-            continue;
-        }
-
-        let key = tokens[1];
-        let value = tokens[3];
-        match key {
-            "appid" => app_id = value.parse::<u32>().ok(),
-            "installdir" => {
-                let library_root = path.parent().map(|p| p.join("common")).unwrap_or_default();
-                install_dir = Some(library_root.join(value));
-            }
-            _ => {}
-        }
-    }
-
-    match (app_id, install_dir) {
-        (Some(id), Some(dir)) => Ok(Some((id, dir))),
-        _ => Ok(None),
-    }
+    Ok(Some((app_id, install_dir)))
 }
 
 pub fn build_game_library(

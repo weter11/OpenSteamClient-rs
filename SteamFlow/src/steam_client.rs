@@ -2,6 +2,7 @@ use crate::cm_list::get_cm_endpoints;
 use crate::config::{load_session, save_session};
 use crate::models::{LibraryGame, OwnedGame, SessionState};
 use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -283,22 +284,31 @@ impl SteamClient {
 }
 
 fn parse_launch_info_from_vdf(appid: u32, raw_vdf: &str) -> Result<LaunchInfo> {
-    let launch_sections = parse_launch_sections(raw_vdf);
-    if launch_sections.is_empty() {
+    let parsed: ProductInfoEnvelope =
+        keyvalues_serde::from_str(raw_vdf).context("failed to parse product info VDF")?;
+
+    let config = parsed
+        .appinfo
+        .and_then(|appinfo| appinfo.config)
+        .or(parsed.config)
+        .ok_or_else(|| anyhow!("missing config section in product info for app {appid}"))?;
+
+    if config.launch.is_empty() {
         bail!("no launch entries found for app {appid}")
     }
 
     let mut chosen = None;
-    for section in &launch_sections {
-        let oslist = section.get("oslist").cloned().unwrap_or_default();
+    for section in config.launch.values() {
+        let oslist = section.oslist.as_deref().unwrap_or_default();
         if oslist.to_ascii_lowercase().contains("linux") {
             chosen = Some((section, LaunchTarget::NativeLinux));
             break;
         }
     }
+
     if chosen.is_none() {
-        for section in &launch_sections {
-            let oslist = section.get("oslist").cloned().unwrap_or_default();
+        for section in config.launch.values() {
+            let oslist = section.oslist.as_deref().unwrap_or_default();
             if oslist.to_ascii_lowercase().contains("windows") {
                 chosen = Some((section, LaunchTarget::WindowsProton));
                 break;
@@ -311,76 +321,70 @@ fn parse_launch_info_from_vdf(appid: u32, raw_vdf: &str) -> Result<LaunchInfo> {
 
     Ok(LaunchInfo {
         app_id: appid,
-        executable: section.get("executable").cloned().unwrap_or_default(),
-        arguments: section.get("arguments").cloned().unwrap_or_default(),
+        executable: section.executable.clone().unwrap_or_default(),
+        arguments: section.arguments.clone().unwrap_or_default(),
         target,
     })
 }
 
-fn parse_launch_sections(raw: &str) -> Vec<HashMap<String, String>> {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut in_launch = false;
-    let mut launch_depth = 0usize;
-    let mut sections = Vec::new();
-    let mut current = HashMap::<String, String>::new();
-    let mut in_option_block = false;
+#[derive(Debug, Deserialize)]
+struct ProductInfoEnvelope {
+    #[serde(default)]
+    appinfo: Option<ProductInfoAppInfo>,
+    #[serde(default)]
+    config: Option<ProductInfoConfig>,
+}
 
-    for line in lines {
-        let trimmed = line.trim();
+#[derive(Debug, Deserialize)]
+struct ProductInfoAppInfo {
+    #[serde(default)]
+    config: Option<ProductInfoConfig>,
+}
 
-        if !in_launch && trimmed.contains("\"launch\"") {
-            in_launch = true;
-            continue;
-        }
+#[derive(Debug, Deserialize)]
+struct ProductInfoConfig {
+    #[serde(default)]
+    launch: HashMap<String, ProductLaunchEntry>,
+}
 
-        if in_launch {
-            if trimmed == "{" {
-                launch_depth += 1;
-                continue;
-            }
+#[derive(Debug, Deserialize)]
+struct ProductLaunchEntry {
+    #[serde(default)]
+    executable: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+    #[serde(default)]
+    oslist: Option<String>,
+}
 
-            if trimmed == "}" {
-                if in_option_block && !current.is_empty() {
-                    sections.push(current.clone());
-                    current.clear();
-                    in_option_block = false;
-                }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-                if launch_depth == 0 {
-                    in_launch = false;
-                    continue;
-                }
-
-                launch_depth -= 1;
-                if launch_depth == 0 {
-                    in_launch = false;
-                }
-                continue;
-            }
-
-            let tokens: Vec<&str> = trimmed.split('"').collect();
-            if tokens.len() >= 4 {
-                let key = tokens[1];
-                let value = tokens[3];
-
-                if key.chars().all(|c| c.is_ascii_digit()) {
-                    if in_option_block && !current.is_empty() {
-                        sections.push(current.clone());
-                        current.clear();
-                    }
-                    in_option_block = true;
-                } else if in_option_block {
-                    current.insert(key.to_string(), value.to_string());
-                }
-            }
-        }
+    #[test]
+    fn parses_linux_launch_section_from_vdf() {
+        let raw = r#""appinfo"
+{
+  "appid" "10"
+  "config"
+  {
+    "launch"
+    {
+      "0"
+      {
+        "executable" "linux/game.sh"
+        "arguments" "-foo -bar"
+        "oslist" "linux"
+      }
     }
+  }
+}"#;
 
-    if !current.is_empty() {
-        sections.push(current);
+        let launch = parse_launch_info_from_vdf(10, raw).expect("parse launch info");
+        assert_eq!(launch.target, LaunchTarget::NativeLinux);
+        assert_eq!(launch.executable, "linux/game.sh");
+        assert_eq!(launch.arguments, "-foo -bar");
     }
-
-    sections
 }
 
 fn split_args(args: &str) -> Vec<String> {
