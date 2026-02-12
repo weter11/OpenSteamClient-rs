@@ -4,7 +4,7 @@ Rust prototype of a Steam launcher that uses `steam-vent` for protocol/auth tran
 
 ## Stack
 - `steam-vent` (`0.4.2`) for Steam protocol and auth workflow.
-- `steam-vent-proto` (`=0.5.2`) for protobuf request/response types.
+- `steam-vent-proto` (`0.5.2`) for protobuf request/response types.
 - `egui` / `eframe` for desktop GUI.
 - `tokio` for async tasks and background downloads.
 - `keyvalues-serde` for VDF parsing.
@@ -50,8 +50,9 @@ cargo run --manifest-path SteamFlow/Cargo.toml
 
 
 ## Install/download pipeline skeleton
-- Added a local pipeline model with staged progression:
-  1. content manifest
-  2. depot download
-  3. install-state finalize
-- Current implementation is intentionally a skeleton used to wire UI state and future network/integrity integration.
+- Added a four-phase pipeline model and implementation scaffolding:
+  1. Get Manifest ID (appinfo/PICS parsing)
+  2. Get Security Info (depot key + CDN servers/auth token)
+  3. Download/Decode Manifest (HTTP + protobuf payload parse)
+  4. Chunk Download Loop (download/decrypt/decompress/write)
+- `src/download_pipeline.rs` contains the phase logic and helper functions, while UI currently drives a safe staged skeleton in `src/install.rs`.

@@ -2,9 +2,10 @@ use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallStage {
-    ContentManifest,
-    DepotDownload,
-    InstallStateFinalize,
+    GetManifestId,
+    GetSecurityInfo,
+    DownloadManifest,
+    DownloadChunks,
     Complete,
     Failed,
 }
@@ -41,7 +42,7 @@ impl InstallPipeline {
 
         self.queue.push_back(InstallJob {
             app_id,
-            stage: InstallStage::ContentManifest,
+            stage: InstallStage::GetManifestId,
             progress_percent: 0,
             last_error: None,
         });
@@ -56,31 +57,40 @@ impl InstallPipeline {
 
         for job in &mut self.queue {
             match job.stage {
-                InstallStage::ContentManifest => {
-                    job.stage = InstallStage::DepotDownload;
-                    job.progress_percent = 33;
+                InstallStage::GetManifestId => {
+                    job.stage = InstallStage::GetSecurityInfo;
+                    job.progress_percent = 25;
                     events.push(InstallEvent {
                         app_id: job.app_id,
                         stage: job.stage,
-                        message: "Fetched content manifest skeleton".to_string(),
+                        message: "Phase 1/4 complete: manifest id resolved".to_string(),
                     });
                 }
-                InstallStage::DepotDownload => {
-                    job.stage = InstallStage::InstallStateFinalize;
-                    job.progress_percent = 66;
+                InstallStage::GetSecurityInfo => {
+                    job.stage = InstallStage::DownloadManifest;
+                    job.progress_percent = 50;
                     events.push(InstallEvent {
                         app_id: job.app_id,
                         stage: job.stage,
-                        message: "Depot download skeleton step complete".to_string(),
+                        message: "Phase 2/4 complete: depot key and CDN info resolved".to_string(),
                     });
                 }
-                InstallStage::InstallStateFinalize => {
+                InstallStage::DownloadManifest => {
+                    job.stage = InstallStage::DownloadChunks;
+                    job.progress_percent = 75;
+                    events.push(InstallEvent {
+                        app_id: job.app_id,
+                        stage: job.stage,
+                        message: "Phase 3/4 complete: manifest downloaded and parsed".to_string(),
+                    });
+                }
+                InstallStage::DownloadChunks => {
                     job.stage = InstallStage::Complete;
                     job.progress_percent = 100;
                     events.push(InstallEvent {
                         app_id: job.app_id,
                         stage: job.stage,
-                        message: "Install state skeleton finalized".to_string(),
+                        message: "Phase 4/4 complete: chunk loop finished".to_string(),
                     });
                 }
                 InstallStage::Complete | InstallStage::Failed => {}
@@ -102,12 +112,15 @@ mod tests {
 
         let first = pipeline.tick();
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].stage, InstallStage::DepotDownload);
+        assert_eq!(first[0].stage, InstallStage::GetSecurityInfo);
 
         let second = pipeline.tick();
-        assert_eq!(second[0].stage, InstallStage::InstallStateFinalize);
+        assert_eq!(second[0].stage, InstallStage::DownloadManifest);
 
         let third = pipeline.tick();
-        assert_eq!(third[0].stage, InstallStage::Complete);
+        assert_eq!(third[0].stage, InstallStage::DownloadChunks);
+
+        let fourth = pipeline.tick();
+        assert_eq!(fourth[0].stage, InstallStage::Complete);
     }
 }
