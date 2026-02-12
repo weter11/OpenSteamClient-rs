@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use tokio::fs;
 
 pub fn config_dir() -> Result<PathBuf> {
-    let dirs = ProjectDirs::from("io", "CustomSteamLauncher", "CustomSteamLauncher")
+    let dirs = ProjectDirs::from("io", "SteamFlow", "SteamFlow")
         .context("failed to resolve config directory")?;
     Ok(dirs.config_dir().to_path_buf())
 }
 
 pub fn opensteam_image_cache_dir() -> Result<PathBuf> {
-    Ok(PathBuf::from("./config/CustomSteamLauncher/images"))
+    Ok(PathBuf::from("./config/SteamFlow/images"))
 }
 
 pub async fn load_session() -> Result<SessionState> {

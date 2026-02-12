@@ -1,0 +1,556 @@
+use crate::cm_list::get_cm_endpoints;
+use crate::config::{load_session, save_session};
+use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
+use crate::models::{
+    DownloadProgress, DownloadProgressState, LibraryGame, OwnedGame, SessionState, SteamGuardReq,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use steam_vent::auth::{
+    AuthConfirmationHandler, ConfirmationMethod, DeviceConfirmationHandler, FileGuardDataStore,
+    UserProvidedAuthConfirmationHandler,
+};
+use steam_vent::connection::Connection;
+use steam_vent::proto::steammessages_player_steamclient::{
+    CPlayer_GetOwnedGames_Request, CPlayer_GetOwnedGames_Response,
+};
+use steam_vent::{ConnectionError, ConnectionTrait, ServerList};
+use tokio::io::{duplex, sink, AsyncWriteExt};
+use tokio::sync::mpsc::Receiver;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginState {
+    Connected,
+    AwaitingCredentialSession,
+    AwaitingGuardConfirmation,
+    AwaitingPollResult,
+    AwaitingAccessTokenLogon,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTarget {
+    NativeLinux,
+    WindowsProton,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchInfo {
+    pub app_id: u32,
+    pub executable: String,
+    pub arguments: String,
+    pub target: LaunchTarget,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmationPrompt {
+    pub requirement: SteamGuardReq,
+    pub details: String,
+}
+
+pub struct SteamClient {
+    connection: Option<Connection>,
+    state: LoginState,
+    connected_at: Option<Instant>,
+    active_cm: Option<SocketAddr>,
+    server_list: Option<ServerList>,
+    pending_confirmations: Vec<ConfirmationPrompt>,
+}
+
+impl SteamClient {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            connection: None,
+            state: LoginState::Connected,
+            connected_at: None,
+            active_cm: None,
+            server_list: None,
+            pending_confirmations: Vec::new(),
+        })
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    pub fn pending_confirmations(&self) -> &[ConfirmationPrompt] {
+        &self.pending_confirmations
+    }
+
+    pub fn clear_pending_confirmations(&mut self) {
+        self.pending_confirmations.clear();
+    }
+
+    pub fn is_auth_error_text(message: &str) -> bool {
+        let msg = message.to_ascii_lowercase();
+        msg.contains("invalid access token")
+            || msg.contains("not logged on")
+            || msg.contains("apierror(notloggedon)")
+            || msg.contains("expired")
+            || msg.contains("session")
+    }
+
+    pub async fn connect(&mut self) -> Result<()> {
+        let server_list = self.resolve_server_list().await?;
+        self.active_cm = Some(server_list.pick());
+        self.connected_at = Some(Instant::now());
+        self.state = LoginState::Connected;
+        Ok(())
+    }
+
+    async fn resolve_server_list(&mut self) -> Result<ServerList> {
+        if let Some(existing) = &self.server_list {
+            return Ok(existing.clone());
+        }
+
+        match ServerList::discover().await {
+            Ok(list) => {
+                self.server_list = Some(list.clone());
+                Ok(list)
+            }
+            Err(_) => {
+                let tcp_servers = get_cm_endpoints().await;
+                if tcp_servers.is_empty() {
+                    bail!("failed to discover Steam CM servers and no fallback endpoints were available")
+                }
+
+                let ws_servers = tcp_servers
+                    .iter()
+                    .map(|entry| format!("{}:{}", entry.ip(), entry.port()))
+                    .collect();
+
+                let list = ServerList::new(tcp_servers, ws_servers)
+                    .context("failed constructing fallback server list")?;
+                self.server_list = Some(list.clone());
+                Ok(list)
+            }
+        }
+    }
+
+    pub fn invalidate_session(&mut self) {
+        self.connection = None;
+        self.state = LoginState::Connected;
+    }
+
+    pub fn connected_seconds(&self) -> Option<u64> {
+        self.connected_at.map(|v| v.elapsed().as_secs())
+    }
+
+    pub fn active_cm(&self) -> Option<SocketAddr> {
+        self.active_cm
+    }
+
+    pub async fn restore_session(&mut self) -> Result<SessionState> {
+        let persisted = load_session().await?;
+        let account_name = persisted
+            .account_name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("no persisted account_name found"))?;
+        let refresh_token = persisted
+            .refresh_token
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("no persisted refresh_token found"))?;
+
+        self.connect().await?;
+        self.state = LoginState::AwaitingAccessTokenLogon;
+
+        let server_list = self.resolve_server_list().await?;
+        let connection = Connection::access(&server_list, &account_name, &refresh_token)
+            .await
+            .context("refresh token login failed")?;
+
+        self.connection = Some(connection);
+        let session = self
+            .session_from_connection(account_name)
+            .context("refresh token login succeeded but no token was available for persistence")?;
+        save_session(&session).await?;
+        self.state = LoginState::Complete;
+        self.pending_confirmations.clear();
+        Ok(session)
+    }
+
+    pub async fn login(
+        &mut self,
+        account_name: String,
+        password: String,
+        guard_code: Option<String>,
+    ) -> Result<SessionState> {
+        self.connect().await?;
+
+        self.state = LoginState::AwaitingCredentialSession;
+        let server_list = self.resolve_server_list().await?;
+
+        self.state = LoginState::AwaitingGuardConfirmation;
+        self.state = LoginState::AwaitingPollResult;
+        self.state = LoginState::AwaitingAccessTokenLogon;
+
+        let login_result = if let Some(code) = guard_code.filter(|v| !v.trim().is_empty()) {
+            let (mut writer, reader) = duplex(64);
+            writer
+                .write_all(format!("{}\n", code.trim()).as_bytes())
+                .await
+                .context("failed to prepare guard code input")?;
+            drop(writer);
+
+            let handler = UserProvidedAuthConfirmationHandler::new(reader, sink())
+                .or(DeviceConfirmationHandler);
+
+            Connection::login(
+                &server_list,
+                &account_name,
+                &password,
+                FileGuardDataStore::user_cache(),
+                handler,
+            )
+            .await
+        } else {
+            Connection::login(
+                &server_list,
+                &account_name,
+                &password,
+                FileGuardDataStore::user_cache(),
+                DeviceConfirmationHandler,
+            )
+            .await
+        };
+
+        let connection = match login_result {
+            Ok(connection) => connection,
+            Err(ConnectionError::UnsupportedConfirmationAction(methods)) => {
+                self.pending_confirmations =
+                    methods.iter().map(map_confirmation).collect::<Vec<_>>();
+                bail!("Steam Guard confirmation required")
+            }
+            Err(other) => return Err(anyhow!(other)).context("steam-vent login flow failed"),
+        };
+
+        self.connection = Some(connection);
+        let session = self
+            .session_from_connection(account_name)
+            .context("login succeeded but no token was available for persistence")?;
+        save_session(&session).await?;
+        self.state = LoginState::Complete;
+        self.pending_confirmations.clear();
+        Ok(session)
+    }
+
+    fn session_from_connection(&self, account_name: String) -> Option<SessionState> {
+        let connection = self.connection.as_ref()?;
+        let steam_id = u64::from(connection.steam_id());
+        Some(SessionState {
+            account_name: Some(account_name),
+            steam_id: Some(steam_id),
+            refresh_token: connection.access_token().map(ToString::to_string),
+            client_instance_id: None,
+        })
+    }
+
+    pub fn install_game(&self, appid: u32) -> Result<Receiver<DownloadProgress>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .cloned()
+            .context("steam connection not initialized")?;
+
+        let install_dir = std::env::temp_dir()
+            .join("steamflow_downloads")
+            .join(appid.to_string());
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+
+        tokio::task::spawn(async move {
+            let _ = tx
+                .send(DownloadProgress {
+                    state: DownloadProgressState::Queued,
+                    bytes_downloaded: 0,
+                    total_bytes: 0,
+                    current_file: String::new(),
+                })
+                .await;
+
+            let plan = DepotDownloadPlan {
+                app_id: appid,
+                depot_id: 0,
+                manifest_id: 0,
+                platform: DepotPlatform::Linux,
+                language: "english".to_string(),
+            };
+
+            let _ = tx
+                .send(DownloadProgress {
+                    state: DownloadProgressState::Downloading,
+                    bytes_downloaded: 0,
+                    total_bytes: 0,
+                    current_file: "resolving manifest".to_string(),
+                })
+                .await;
+
+            let result = tokio::task::spawn_blocking(move || {
+                download_pipeline::execute_four_step_download(&connection, &plan, &install_dir)
+            })
+            .await;
+
+            match result {
+                Ok(Ok(())) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Completed,
+                            bytes_downloaded: 1,
+                            total_bytes: 1,
+                            current_file: "completed".to_string(),
+                        })
+                        .await;
+                }
+                Ok(Err(err)) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Failed,
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            current_file: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Failed,
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            current_file: format!("download task join failure: {err}"),
+                        })
+                        .await;
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    pub async fn fetch_owned_games(&mut self) -> Result<Vec<OwnedGame>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+
+        let request = CPlayer_GetOwnedGames_Request {
+            steamid: Some(u64::from(connection.steam_id())),
+            include_appinfo: Some(true),
+            include_played_free_games: Some(true),
+            ..Default::default()
+        };
+
+        let response: CPlayer_GetOwnedGames_Response = connection
+            .service_method(request)
+            .await
+            .context("failed calling Player.GetOwnedGames")?;
+
+        let mut owned = Vec::new();
+        for game in response.games {
+            owned.push(OwnedGame {
+                app_id: game.appid() as u32,
+                name: if game.name().is_empty() {
+                    format!("App {}", game.appid())
+                } else {
+                    game.name().to_string()
+                },
+                playtime_forever_minutes: game.playtime_forever() as u32,
+            });
+        }
+
+        Ok(owned)
+    }
+
+    pub async fn refresh_owned_games(&mut self, _session: &SessionState) -> Result<Vec<OwnedGame>> {
+        self.fetch_owned_games().await
+    }
+
+    pub async fn get_launch_info(&mut self, appid: u32) -> Result<LaunchInfo> {
+        let _ = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+
+        bail!(
+            "launch metadata fetch via PICS is not yet implemented with steam-vent 0.4.2 for app {appid}"
+        )
+    }
+
+    pub fn launch_game(
+        &self,
+        app: &LibraryGame,
+        launch_info: &LaunchInfo,
+        proton_path: Option<&str>,
+    ) -> Result<()> {
+        let install_dir = PathBuf::from(
+            app.install_path
+                .clone()
+                .ok_or_else(|| anyhow!("game {} is not installed", app.app_id))?,
+        );
+
+        let executable = install_dir.join(&launch_info.executable);
+        let args = split_args(&launch_info.arguments);
+
+        match launch_info.target {
+            LaunchTarget::NativeLinux => {
+                let mut cmd = Command::new(&executable);
+                cmd.args(args);
+
+                let bin_dir = executable.parent().unwrap_or_else(|| Path::new("."));
+                let existing_ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                let new_ld = if existing_ld.is_empty() {
+                    bin_dir.to_string_lossy().to_string()
+                } else {
+                    format!("{}:{}", bin_dir.to_string_lossy(), existing_ld)
+                };
+                cmd.env("LD_LIBRARY_PATH", new_ld);
+
+                cmd.spawn().context("failed to spawn native linux game")?;
+            }
+            LaunchTarget::WindowsProton => {
+                let proton = proton_path
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| anyhow!("proton path is required for Windows launch"))?;
+
+                let mut cmd = Command::new(proton);
+                cmd.arg("run").arg(&executable).args(args);
+                cmd.env("SteamAppId", app.app_id.to_string());
+                cmd.spawn().context("failed to spawn proton game")?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn map_confirmation(method: &ConfirmationMethod) -> ConfirmationPrompt {
+    let details = method.confirmation_details().to_string();
+    let requirement = match method.confirmation_type() {
+        "email" => SteamGuardReq::EmailCode {
+            domain_hint: details.clone(),
+        },
+        "device code" => SteamGuardReq::DeviceCode,
+        "device confirmation" => SteamGuardReq::DeviceConfirmation,
+        _ => SteamGuardReq::DeviceConfirmation,
+    };
+
+    ConfirmationPrompt {
+        requirement,
+        details,
+    }
+}
+
+fn parse_launch_info_from_vdf(appid: u32, raw_vdf: &str) -> Result<LaunchInfo> {
+    let parsed: ProductInfoEnvelope =
+        keyvalues_serde::from_str(raw_vdf).context("failed to parse product info VDF")?;
+
+    let config = parsed
+        .appinfo
+        .and_then(|appinfo| appinfo.config)
+        .or(parsed.config)
+        .ok_or_else(|| anyhow!("missing config section in product info for app {appid}"))?;
+
+    if config.launch.is_empty() {
+        bail!("no launch entries found for app {appid}")
+    }
+
+    let mut chosen = None;
+    for section in config.launch.values() {
+        let oslist = section.oslist.as_deref().unwrap_or_default();
+        if oslist.to_ascii_lowercase().contains("linux") {
+            chosen = Some((section, LaunchTarget::NativeLinux));
+            break;
+        }
+    }
+
+    if chosen.is_none() {
+        for section in config.launch.values() {
+            let oslist = section.oslist.as_deref().unwrap_or_default();
+            if oslist.to_ascii_lowercase().contains("windows") {
+                chosen = Some((section, LaunchTarget::WindowsProton));
+                break;
+            }
+        }
+    }
+
+    let (section, target) =
+        chosen.ok_or_else(|| anyhow!("no linux/windows launch option found"))?;
+
+    Ok(LaunchInfo {
+        app_id: appid,
+        executable: section.executable.clone().unwrap_or_default(),
+        arguments: section.arguments.clone().unwrap_or_default(),
+        target,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductInfoEnvelope {
+    #[serde(default)]
+    appinfo: Option<ProductInfoAppInfo>,
+    #[serde(default)]
+    config: Option<ProductInfoConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductInfoAppInfo {
+    #[serde(default)]
+    config: Option<ProductInfoConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductInfoConfig {
+    #[serde(default)]
+    launch: HashMap<String, ProductLaunchEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductLaunchEntry {
+    #[serde(default)]
+    executable: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+    #[serde(default)]
+    oslist: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_launch_section_from_vdf() {
+        let raw = r#""appinfo"
+{
+  "appid" "10"
+  "config"
+  {
+    "launch"
+    {
+      "0"
+      {
+        "executable" "linux/game.sh"
+        "arguments" "-foo -bar"
+        "oslist" "linux"
+      }
+    }
+  }
+}"#;
+
+        let launch = parse_launch_info_from_vdf(10, raw).expect("parse launch info");
+        assert_eq!(launch.target, LaunchTarget::NativeLinux);
+        assert_eq!(launch.executable, "linux/game.sh");
+        assert_eq!(launch.arguments, "-foo -bar");
+    }
+}
+
+fn split_args(args: &str) -> Vec<String> {
+    args.split_whitespace().map(ToString::to_string).collect()
+}
