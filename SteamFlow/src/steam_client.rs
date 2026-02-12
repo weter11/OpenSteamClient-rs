@@ -1,6 +1,9 @@
 use crate::cloud_sync::{default_cloud_root, CloudClient};
 use crate::cm_list::get_cm_endpoints;
-use crate::config::{load_session, save_session};
+use crate::config::{
+    library_cache_path, load_launcher_config, load_library_cache, load_session, save_library_cache,
+    save_session,
+};
 use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
 use crate::models::{
     DownloadProgress, DownloadProgressState, LibraryGame, OwnedGame, SessionState, SteamGuardReq,
@@ -37,6 +40,7 @@ enum LoginState {
     AwaitingPollResult,
     AwaitingAccessTokenLogon,
     Complete,
+    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +89,10 @@ impl SteamClient {
         self.connection.is_some()
     }
 
+    pub fn is_offline(&self) -> bool {
+        self.state == LoginState::Offline
+    }
+
     pub fn pending_confirmations(&self) -> &[ConfirmationPrompt] {
         &self.pending_confirmations
     }
@@ -103,11 +111,21 @@ impl SteamClient {
     }
 
     pub async fn connect(&mut self) -> Result<()> {
-        let server_list = self.resolve_server_list().await?;
-        self.active_cm = Some(server_list.pick());
-        self.connected_at = Some(Instant::now());
-        self.state = LoginState::Connected;
-        Ok(())
+        match self.resolve_server_list().await {
+            Ok(server_list) => {
+                self.active_cm = Some(server_list.pick());
+                self.connected_at = Some(Instant::now());
+                self.state = LoginState::Connected;
+                Ok(())
+            }
+            Err(err) => {
+                if self.try_enter_offline_mode().await? {
+                    tracing::warn!("Steam unavailable; entering offline mode");
+                    return Ok(());
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn resolve_server_list(&mut self) -> Result<ServerList> {
@@ -139,6 +157,16 @@ impl SteamClient {
         }
     }
 
+    async fn try_enter_offline_mode(&mut self) -> Result<bool> {
+        let cache_path = library_cache_path()?;
+        if cache_path.exists() {
+            self.state = LoginState::Offline;
+            self.connection = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn invalidate_session(&mut self) {
         self.connection = None;
         self.state = LoginState::Connected;
@@ -166,6 +194,9 @@ impl SteamClient {
             .ok_or_else(|| anyhow!("no persisted refresh_token found"))?;
 
         self.connect().await?;
+        if self.is_offline() {
+            bail!("offline mode: using cached library");
+        }
         self.state = LoginState::AwaitingAccessTokenLogon;
 
         let server_list = self.resolve_server_list().await?;
@@ -190,6 +221,9 @@ impl SteamClient {
         guard_code: Option<String>,
     ) -> Result<SessionState> {
         self.connect().await?;
+        if self.is_offline() {
+            bail!("offline mode: using cached library");
+        }
 
         self.state = LoginState::AwaitingCredentialSession;
         let server_list = self.resolve_server_list().await?;
@@ -266,9 +300,14 @@ impl SteamClient {
             .cloned()
             .context("steam connection not initialized")?;
 
-        let install_dir = std::env::temp_dir()
-            .join("steamflow_downloads")
-            .join(appid.to_string());
+        let install_dir =
+            if let Ok(cfg) = tokio::runtime::Handle::current().block_on(load_launcher_config()) {
+                PathBuf::from(cfg.steam_library_path).join(appid.to_string())
+            } else {
+                std::env::temp_dir()
+                    .join("steamflow_downloads")
+                    .join(appid.to_string())
+            };
         let (tx, rx) = tokio::sync::mpsc::channel(128);
 
         tokio::task::spawn(async move {
@@ -371,11 +410,16 @@ impl SteamClient {
             });
         }
 
+        save_library_cache(&owned).await.ok();
         Ok(owned)
     }
 
     pub async fn refresh_owned_games(&mut self, _session: &SessionState) -> Result<Vec<OwnedGame>> {
         self.fetch_owned_games().await
+    }
+
+    pub async fn load_cached_owned_games(&self) -> Result<Vec<OwnedGame>> {
+        load_library_cache().await
     }
 
     pub async fn get_launch_info(&mut self, appid: u32) -> Result<LaunchInfo> {
@@ -419,29 +463,41 @@ impl SteamClient {
     ) -> Result<LaunchInfo> {
         let launch_info = self.get_launch_info(app.app_id).await?;
 
+        let launcher_config = load_launcher_config().await.unwrap_or_default();
         let chosen_proton_path = match launch_info.target {
             LaunchTarget::NativeLinux => None,
-            LaunchTarget::WindowsProton => proton_path,
+            LaunchTarget::WindowsProton => {
+                proton_path.or(Some(launcher_config.proton_version.as_str()))
+            }
         };
 
-        let cloud_client = CloudClient::new(
-            self.connection
-                .as_ref()
-                .cloned()
-                .context("steam connection not initialized")?,
-        );
-        let local_root = default_cloud_root(cloud_client.steam_id(), app.app_id)?;
+        let cloud_enabled = launcher_config.enable_cloud_sync && !self.is_offline();
+        let mut cloud_client = None;
+        let mut local_root = None;
 
-        tracing::info!(appid = app.app_id, path = %local_root.display(), "Syncing Cloud...");
-        cloud_client.sync_down(app.app_id, &local_root).await?;
+        if cloud_enabled {
+            let client = CloudClient::new(
+                self.connection
+                    .as_ref()
+                    .cloned()
+                    .context("steam connection not initialized")?,
+            );
+            let root = default_cloud_root(client.steam_id(), app.app_id)?;
+            tracing::info!(appid = app.app_id, path = %root.display(), "Syncing Cloud...");
+            client.sync_down(app.app_id, &root).await?;
+            cloud_client = Some(client);
+            local_root = Some(root);
+        }
 
         let mut child = self.spawn_game_process(app, &launch_info, chosen_proton_path)?;
         child
             .wait()
             .context("failed waiting for game process exit")?;
 
-        cloud_client.sync_up(app.app_id, &local_root).await?;
-        tracing::info!(appid = app.app_id, "Upload Complete");
+        if let (Some(client), Some(root)) = (cloud_client.as_ref(), local_root.as_ref()) {
+            client.sync_up(app.app_id, root).await?;
+            tracing::info!(appid = app.app_id, "Upload Complete");
+        }
 
         Ok(launch_info)
     }

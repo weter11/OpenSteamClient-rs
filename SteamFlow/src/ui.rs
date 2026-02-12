@@ -1,4 +1,6 @@
-use crate::config::opensteam_image_cache_dir;
+use crate::config::{
+    load_launcher_config, opensteam_image_cache_dir, save_launcher_config, LauncherConfig,
+};
 use crate::install::{InstallPipeline, InstallStage, ProgressEvent};
 use crate::library::{build_game_library, scan_installed_app_paths};
 use crate::models::{DownloadProgress, DownloadProgressState, LibraryGame, SteamGuardReq};
@@ -6,10 +8,17 @@ use crate::steam_client::SteamClient;
 use eframe::egui;
 use egui::{ColorImage, TextureHandle};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use tokio::runtime::Runtime;
 
 pub type AppId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtonSource {
+    Steam,
+    Custom,
+}
 
 pub struct SteamLauncher {
     runtime: Runtime,
@@ -34,12 +43,19 @@ pub struct SteamLauncher {
     active_download_appid: Option<u32>,
     live_download_progress: Option<DownloadProgress>,
     play_result_rx: Option<Receiver<String>>,
+    show_settings: bool,
+    launcher_config: LauncherConfig,
+    proton_source: ProtonSource,
+    steam_protons: Vec<String>,
+    custom_protons: Vec<String>,
 }
 
 impl SteamLauncher {
     pub fn new(runtime: Runtime, client: SteamClient, library: Vec<LibraryGame>) -> Self {
         let (image_tx, image_rx) = mpsc::channel();
         let authenticated = client.is_authenticated();
+        let launcher_config = runtime.block_on(load_launcher_config()).unwrap_or_default();
+        let (steam_protons, custom_protons) = scan_proton_runtimes();
         Self {
             runtime,
             client,
@@ -67,6 +83,11 @@ impl SteamLauncher {
             active_download_appid: None,
             live_download_progress: None,
             play_result_rx: None,
+            show_settings: false,
+            launcher_config,
+            proton_source: ProtonSource::Steam,
+            steam_protons,
+            custom_protons,
         }
     }
 
@@ -259,6 +280,21 @@ impl SteamLauncher {
         let owned = match self.runtime.block_on(self.client.fetch_owned_games()) {
             Ok(games) => games,
             Err(err) => {
+                if self.client.is_offline() {
+                    let cached = self
+                        .runtime
+                        .block_on(self.client.load_cached_owned_games())
+                        .unwrap_or_default();
+                    let installed = self
+                        .runtime
+                        .block_on(scan_installed_app_paths())
+                        .unwrap_or_default();
+                    self.library = build_game_library(cached, installed).games;
+                    self.status =
+                        format!("OFFLINE MODE: loaded {} cached games", self.library.len());
+                    return;
+                }
+
                 self.status = format!("Failed to refresh library: {err}");
                 if SteamClient::is_auth_error_text(&err.to_string()) {
                     self.needs_reauth = true;
@@ -302,12 +338,22 @@ impl SteamLauncher {
                 self.needs_reauth = false;
                 self.auth_guard_code.clear();
                 self.client.clear_pending_confirmations();
-                self.status = "Login successful".to_string();
+                self.status = if self.client.is_offline() {
+                    "OFFLINE MODE".to_string()
+                } else {
+                    "Login successful".to_string()
+                };
                 self.refresh_library();
             }
             Err(err) => {
-                self.status = format!("Login failed: {err}");
-                self.needs_reauth = true;
+                if self.client.is_offline() {
+                    self.needs_reauth = false;
+                    self.status = "OFFLINE MODE".to_string();
+                    self.refresh_library();
+                } else {
+                    self.status = format!("Login failed: {err}");
+                    self.needs_reauth = true;
+                }
             }
         }
     }
@@ -393,6 +439,39 @@ impl SteamLauncher {
     }
 }
 
+fn scan_proton_runtimes() -> (Vec<String>, Vec<String>) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let steam_tools = PathBuf::from(&home).join(".local/share/Steam/steamapps/common");
+    let custom_tools = PathBuf::from(&home).join(".local/share/Steam/compatibilitytools.d");
+
+    let mut steam = vec!["experimental".to_string()];
+    if let Ok(entries) = std::fs::read_dir(steam_tools) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.to_ascii_lowercase().contains("proton") {
+                    steam.push(name);
+                }
+            }
+        }
+    }
+
+    let mut custom = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(custom_tools) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                custom.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+
+    steam.sort();
+    steam.dedup();
+    custom.sort();
+    custom.dedup();
+    (steam, custom)
+}
+
 impl eframe::App for SteamLauncher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_image_results(ctx);
@@ -408,9 +487,16 @@ impl eframe::App for SteamLauncher {
                     self.refresh_library();
                 }
                 ui.separator();
+                if ui.button("Settings").clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+                ui.separator();
                 ui.label("Proton path (for Windows games):");
                 ui.text_edit_singleline(&mut self.proton_path_for_windows);
             });
+            if self.client.is_offline() {
+                ui.colored_label(egui::Color32::YELLOW, "OFFLINE MODE");
+            }
             if let Some(last) = self.install_log.last() {
                 ui.label(last);
             }
@@ -423,6 +509,63 @@ impl eframe::App for SteamLauncher {
                 if self.needs_reauth {
                     self.auth_ui(ui);
                     return;
+                }
+
+                if self.show_settings {
+                    ui.heading("Settings");
+                    ui.label("Steam Library Path");
+                    ui.text_edit_singleline(&mut self.launcher_config.steam_library_path);
+
+                    ui.add_enabled_ui(!self.client.is_offline(), |ui| {
+                        ui.checkbox(
+                            &mut self.launcher_config.enable_cloud_sync,
+                            "Enable Cloud Sync",
+                        );
+                    });
+
+                    ui.label("Proton Source");
+                    ui.radio_value(
+                        &mut self.proton_source,
+                        ProtonSource::Steam,
+                        "Steam runtimes",
+                    );
+                    ui.radio_value(
+                        &mut self.proton_source,
+                        ProtonSource::Custom,
+                        "Custom compatibilitytools.d",
+                    );
+
+                    let selected_list = if self.proton_source == ProtonSource::Steam {
+                        &self.steam_protons
+                    } else {
+                        &self.custom_protons
+                    };
+
+                    egui::ComboBox::from_label("Proton Version")
+                        .selected_text(self.launcher_config.proton_version.clone())
+                        .show_ui(ui, |ui| {
+                            for entry in selected_list {
+                                ui.selectable_value(
+                                    &mut self.launcher_config.proton_version,
+                                    entry.clone(),
+                                    entry,
+                                );
+                            }
+                        });
+
+                    if ui.button("Save Settings").clicked() {
+                        if self
+                            .runtime
+                            .block_on(save_launcher_config(&self.launcher_config))
+                            .is_ok()
+                        {
+                            self.status = "Settings saved".to_string();
+                        } else {
+                            self.status = "Failed to save settings".to_string();
+                        }
+                    }
+
+                    ui.separator();
                 }
 
                 ui.heading("Games");
@@ -532,7 +675,10 @@ impl eframe::App for SteamLauncher {
                     .fill(egui::Color32::from_rgb(33, 150, 243))
                     .min_size(egui::vec2(160.0, 42.0));
 
-                    if ui.add(button).clicked() {
+                    if self.client.is_offline() {
+                        ui.label("Downloads disabled in offline mode.");
+                    }
+                    if ui.add_enabled(!self.client.is_offline(), button).clicked() {
                         self.install_pipeline.enqueue(game.app_id);
                         match self.client.install_game(game.app_id) {
                             Ok(rx) => {
