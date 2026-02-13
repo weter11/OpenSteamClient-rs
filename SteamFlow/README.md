@@ -30,6 +30,8 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 - **Steam Cloud Sync**: Automatic sync-down before launch and sync-up after game exit (if enabled in settings).
 
 ## GUI
+- Context menu `Advanced > Depot Browser` opens a browser for app depots and manifest file trees.
+- Per-file depot download support from the Depot Browser window.
 - Integrated authentication panel (account/password + optional Steam Guard code).
 - Confirmation-type specific Steam Guard hints: email/device code vs mobile approval flow.
 - Validation messaging when a code is required but missing.
@@ -50,6 +52,8 @@ cargo run --manifest-path SteamFlow/Cargo.toml
 ```
 
 ## Install/download pipeline
+- Install target now uses `<steam_library_path>/steamapps/common/<game>` instead of temp paths.
+- App manifests are now written to `<steam_library_path>/steamapps/appmanifest_<appid>.acf` after installs complete so local scan works after restart.
 - Implemented a four-phase pipeline in `src/download_pipeline.rs`:
   1. **Get Manifest ID**: PICS product info request + VDF parsing to find the correct depot and manifest GID for the target platform.
   2. **Get Security Info**: Request depot decryption keys + CDN server list and auth tokens.

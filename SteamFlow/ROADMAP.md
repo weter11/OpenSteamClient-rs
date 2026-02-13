@@ -23,3 +23,6 @@
 7. [x] Add settings view for Proton runtime and Steam library path discovery.
 8. Extend CI to publish signed .deb artifacts from tags.
 9. [x] Implement Steam Cloud Sync (Enumerate/Download/Upload).
+
+10. [x] Add Depot Browser developer tooling (depot list, manifest tree, single-file download).
+11. [x] Harden library scanning fallback and appmanifest parse diagnostics.
