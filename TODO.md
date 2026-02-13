@@ -1,37 +1,54 @@
-# TODO
-## Massive in scope
-- Rewrite OSC to not depend on proprietary client at all
-  - The more I work on this project the more I want to do this
-    - The app info system is terrible.
-    - Everything is terrible.
-    - Race conditions everywhere...
-    - Appinfo system is terrible, see the TODOs at OSW/AppsHelper.cs for my input on that issue...
-  - Custom clientdll
-    - Custom ISteamXXX interfaces
-    - No need to implement internal client API at all
-    - Custom IPC system to IPC SDK interfaces instead of internal client interfaces
-## Less massive in scope
-- Rewrite OSC to not be spaghetti
-  - Add tests for the most basic issues:
-    - Missing appinfo
-    - Invalid owned appids
-    - Stuck appinfo loading
-    - "Update Required" on launch
-  - Use MVVM everywhere and delete OSW.Client
-  - Library rewrite
-    - Load all apps synchronously beforehand
-    - Load all library appids and init those apps
-    - Parse library and show only apps which are the correct type and have appinfo
-## Reasonably scoped / low-hanging fruit
-- Update code style:
-  - Decide on cosmetic style
-  - Decide on API style
-    - APIs should either use a "Try"-style (no exceptions, true/false return), or throw exceptions
-      - Currently, we return 0 or other values, such as LibraryFolders_t, EResult, EAppError, etc. These should be refactored.
-    - Don't try to do async app stuff, just preload all appinfo and managed app wrappers at login time for owned apps
-      - The friend list is an exception, as friends may play games you don't own
-      - We should not even provide async APIs for appinfo stuff, as the callbacks are very unreliable...
-    - Prefer some APIs over others
-      - Prefer ToArray over ToList
-      - Prefer ReadOnlySpan over Span in interop scenarios, if the target method does not modify the buffer
-      - Try to never use pointers in interop.
+# SteamFlow TODO & Roadmap
+
+## Immediate Priorities (Alpha)
+- [ ] **Search & Filtering**
+  - Implement a search bar in the library sidebar.
+  - Filter by installed/uninstalled (partially done).
+  - Filter by genre/tags.
+- [ ] **Download Manager Improvements**
+  - Better visualization of download progress (speed, time remaining).
+  - Queue management (pause, resume, reorder).
+  - Proper handling of multiple depots.
+- [ ] **Game Launching Polish**
+  - Better Proton detection and selection.
+  - Support for custom launch options/arguments.
+  - Environment variable support for games.
+- [ ] **UI/UX Polish**
+  - Context menus for games (Install, Uninstall, Properties).
+  - Better error reporting in the UI.
+  - Responsive layout improvements.
+
+## Medium Term (Beta)
+- [ ] **Friends & Social**
+  - Simple friends list.
+  - Online/Offline status.
+  - Chat support.
+- [ ] **Steam Cloud**
+  - Sync game saves on launch/exit.
+  - Conflict resolution UI.
+- [ ] **Workshop Support**
+  - View subscribed items.
+  - Simple enable/disable mod management.
+- [ ] **Collections**
+  - Support for Steam's native collections.
+  - Custom local collections.
+
+## Long Term / Future
+- [ ] **Depot Browser**
+  - Advanced tool for downloading specific game versions or individual files.
+- [ ] **Achievements UI**
+  - Display achievements and progress.
+- [ ] **Store/Community Proxy**
+  - Display store pages without using a full browser engine (maybe via simplified HTML/Markdown rendering or proxied data).
+- [ ] **Settings UI**
+  - Comprehensive client settings.
+  - Account management.
+
+## Technical Debt & Refactoring
+- [ ] **Better Error Handling**
+  - Move away from `anyhow` in some core components to more specific error types.
+- [ ] **Testing**
+  - Add unit tests for `steam_client` logic.
+  - Add tests for download pipeline state machine.
+- [ ] **Modularization**
+  - Split `ui.rs` into smaller components (Sidebar, GameView, Auth, etc.).
