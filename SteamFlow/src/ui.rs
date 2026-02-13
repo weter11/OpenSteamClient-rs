@@ -148,14 +148,33 @@ impl SteamLauncher {
 
             let path = cache_dir.join(format!("{appid}_library_600x900.jpg"));
             if tokio::fs::metadata(&path).await.is_err() {
-                let url = format!(
-                    "https://steamcdn-a.akamaihd.net/steam/apps/{appid}/library_600x900.jpg"
-                );
+                let candidates = [
+                    (
+                        format!(
+                            "https://steamcdn-a.akamaihd.net/steam/apps/{appid}/library_600x900.jpg"
+                        ),
+                        path.clone(),
+                    ),
+                    (
+                        format!("https://steamcdn-a.akamaihd.net/steam/apps/{appid}/header.jpg"),
+                        cache_dir.join(format!("{appid}_header.jpg")),
+                    ),
+                    (
+                        format!("https://steamcdn-a.akamaihd.net/steam/apps/{appid}/portrait.png"),
+                        cache_dir.join(format!("{appid}_portrait.png")),
+                    ),
+                ];
 
-                if let Ok(response) = reqwest::get(url).await {
-                    if response.status().is_success() {
-                        if let Ok(bytes) = response.bytes().await {
-                            let _ = tokio::fs::write(&path, bytes).await;
+                for (url, target_path) in candidates {
+                    if let Ok(response) = reqwest::get(url).await {
+                        if response.status().is_success() {
+                            if let Ok(bytes) = response.bytes().await {
+                                if tokio::fs::write(&target_path, bytes).await.is_ok() {
+                                    let _ =
+                                        tx.send((appid, target_path.to_string_lossy().to_string()));
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -634,23 +653,36 @@ impl eframe::App for SteamLauncher {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (app_id, name) in &visible_games {
                         let selected = self.selected_app == Some(*app_id);
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(selected, name).clicked() {
-                                self.selected_app = Some(*app_id);
-                            }
-                            if self
-                                .library
-                                .iter()
-                                .find(|g| g.app_id == *app_id)
-                                .map(|g| g.update_available)
-                                .unwrap_or(false)
-                            {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(66, 133, 244),
-                                    "Update Queued",
-                                );
+                        let response = ui.selectable_label(selected, name);
+                        if response.clicked() {
+                            self.selected_app = Some(*app_id);
+                        }
+
+                        response.context_menu(|ui| {
+                            if ui.button("Verify Integrity").clicked() {
+                                match self.client.verify_game(*app_id) {
+                                    Ok(rx) => {
+                                        self.download_receiver = Some(rx);
+                                        self.active_download_appid = Some(*app_id);
+                                        self.status = format!("Started verify for app {}", app_id);
+                                    }
+                                    Err(err) => {
+                                        self.status = format!("Failed to verify {}: {err}", app_id);
+                                    }
+                                }
+                                ui.close();
                             }
                         });
+
+                        if self
+                            .library
+                            .iter()
+                            .find(|g| g.app_id == *app_id)
+                            .map(|g| g.update_available)
+                            .unwrap_or(false)
+                        {
+                            ui.colored_label(egui::Color32::from_rgb(66, 133, 244), "Update Available");
+                        }
                     }
                 });
             });
@@ -737,7 +769,7 @@ impl eframe::App for SteamLauncher {
 
                         if game.update_available {
                             let update_button = egui::Button::new(
-                                egui::RichText::new("Update")
+                                egui::RichText::new("⬇ Update")
                                     .color(egui::Color32::WHITE)
                                     .strong(),
                             )
@@ -748,7 +780,7 @@ impl eframe::App for SteamLauncher {
                                 .add_enabled(!self.client.is_offline(), update_button)
                                 .clicked()
                             {
-                                match self.client.install_game(game.app_id) {
+                                match self.client.update_game(game.app_id) {
                                     Ok(rx) => {
                                         self.download_receiver = Some(rx);
                                         self.active_download_appid = Some(game.app_id);

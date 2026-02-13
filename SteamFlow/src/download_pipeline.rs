@@ -3,6 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use flate2::read::GzDecoder;
+use sha1::Digest;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use steam_vent::proto::steammessages_contentsystem_steamclient::{
 };
 use steam_vent::ConnectionTrait;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::install::ProgressEvent;
 use xz2::read::XzDecoder;
@@ -270,6 +271,7 @@ pub struct DownloadState {
     pub client: reqwest::Client,
     pub security: SecurityInfo,
     pub progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    pub smart_verify_existing: bool,
 }
 
 impl DownloadState {
@@ -278,6 +280,7 @@ impl DownloadState {
         install_dir: PathBuf,
         security: SecurityInfo,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+        smart_verify_existing: bool,
     ) -> Self {
         Self {
             manifest,
@@ -285,6 +288,7 @@ impl DownloadState {
             client: reqwest::Client::new(),
             security,
             progress_tx,
+            smart_verify_existing,
         }
     }
 
@@ -310,9 +314,19 @@ impl DownloadState {
                 .with_context(|| format!("failed creating {}", parent.display()))?;
         }
 
+        let file_exists = file_path.exists();
+        let existing_len = if file_exists {
+            std::fs::metadata(&file_path)
+                .map(|meta| meta.len())
+                .unwrap_or_default()
+        } else {
+            0
+        };
+
         let mut output = OpenOptions::new()
             .create(true)
-            .truncate(true)
+            .truncate(!self.smart_verify_existing)
+            .read(self.smart_verify_existing)
             .write(true)
             .open(&file_path)
             .await
@@ -326,7 +340,42 @@ impl DownloadState {
 
         let mut bytes_downloaded = 0_u64;
 
-        for chunk in &file_entry.chunks {
+        for (index, chunk) in file_entry.chunks.iter().enumerate() {
+            let chunk_offset = chunk.offset();
+            let next_offset = file_entry
+                .chunks
+                .get(index + 1)
+                .map(|next| next.offset())
+                .unwrap_or(total_bytes);
+            let expected_chunk_len = next_offset.saturating_sub(chunk_offset) as usize;
+
+            if self.smart_verify_existing
+                && file_exists
+                && expected_chunk_len > 0
+                && chunk_offset + expected_chunk_len as u64 <= existing_len
+            {
+                let mut existing_chunk = vec![0_u8; expected_chunk_len];
+                output
+                    .seek(SeekFrom::Start(chunk_offset))
+                    .await
+                    .with_context(|| format!("failed seeking {}", file_path.display()))?;
+                if output.read_exact(&mut existing_chunk).await.is_ok() {
+                    let digest = sha1::Sha1::digest(&existing_chunk);
+                    if digest.as_slice() == chunk.sha() {
+                        bytes_downloaded =
+                            (bytes_downloaded + expected_chunk_len as u64).min(total_bytes);
+                        if let Some(tx) = &self.progress_tx {
+                            let _ = tx.send(ProgressEvent {
+                                file_name: filename.clone(),
+                                bytes_downloaded,
+                                total_bytes,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let chunk_id = hex::encode(chunk.sha());
             let url = format!(
                 "https://{}/depot/{}/chunk/{}",
@@ -355,7 +404,7 @@ impl DownloadState {
             let processed = process_chunk(chunk_data, &self.security.depot_key);
 
             output
-                .seek(SeekFrom::Start(chunk.offset()))
+                .seek(SeekFrom::Start(chunk_offset))
                 .await
                 .with_context(|| format!("failed seeking {}", file_path.display()))?;
             output
@@ -391,6 +440,7 @@ pub fn phase4_download_chunks(
     manifest: &ContentManifestPayload,
     security: &SecurityInfo,
     install_root: &Path,
+    smart_verify_existing: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(install_root)
         .with_context(|| format!("failed creating install root {}", install_root.display()))?;
@@ -401,6 +451,7 @@ pub fn phase4_download_chunks(
         install_root.to_path_buf(),
         security.clone(),
         None,
+        smart_verify_existing,
     );
     runtime.block_on(state.download_all_files())
 }
@@ -425,7 +476,29 @@ pub fn execute_four_step_download(
     ))?;
 
     let manifest = runtime.block_on(phase3_download_manifest(&selection, &security))?;
-    phase4_download_chunks(&manifest, &security, install_root)?;
+    phase4_download_chunks(&manifest, &security, install_root, false)?;
+    Ok(())
+}
+
+pub fn execute_download_with_manifest_id(
+    connection: &Connection,
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+    install_root: &Path,
+    smart_verify_existing: bool,
+) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+
+    let security = runtime.block_on(phase2_get_security_info(connection, app_id, depot_id))?;
+    let selection = ManifestSelection {
+        app_id,
+        depot_id,
+        manifest_id,
+        appinfo_vdf: String::new(),
+    };
+    let manifest = runtime.block_on(phase3_download_manifest(&selection, &security))?;
+    phase4_download_chunks(&manifest, &security, install_root, smart_verify_existing)?;
     Ok(())
 }
 
