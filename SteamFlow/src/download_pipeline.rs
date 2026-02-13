@@ -3,6 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use flate2::read::GzDecoder;
+use sha1::Digest;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -270,6 +271,7 @@ pub struct DownloadState {
     pub client: reqwest::Client,
     pub security: SecurityInfo,
     pub progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+    pub verify_existing: bool,
 }
 
 impl DownloadState {
@@ -278,6 +280,7 @@ impl DownloadState {
         install_dir: PathBuf,
         security: SecurityInfo,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
+        verify_existing: bool,
     ) -> Self {
         Self {
             manifest,
@@ -285,6 +288,7 @@ impl DownloadState {
             client: reqwest::Client::new(),
             security,
             progress_tx,
+            verify_existing,
         }
     }
 
@@ -308,6 +312,26 @@ impl DownloadState {
         if let Some(parent) = file_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed creating {}", parent.display()))?;
+        }
+
+        if self.verify_existing
+            && file_path.exists()
+            && file_entry.sha_filename().len() == 20
+            && file_entry.size() > 0
+        {
+            if let Ok(bytes) = std::fs::read(&file_path) {
+                let digest = sha1::Sha1::digest(&bytes);
+                if digest.as_slice() == file_entry.sha_filename() {
+                    if let Some(tx) = &self.progress_tx {
+                        let _ = tx.send(ProgressEvent {
+                            file_name: filename.clone(),
+                            bytes_downloaded: file_entry.size(),
+                            total_bytes: file_entry.size(),
+                        });
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         let mut output = OpenOptions::new()
@@ -391,6 +415,7 @@ pub fn phase4_download_chunks(
     manifest: &ContentManifestPayload,
     security: &SecurityInfo,
     install_root: &Path,
+    verify_existing: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(install_root)
         .with_context(|| format!("failed creating install root {}", install_root.display()))?;
@@ -401,6 +426,7 @@ pub fn phase4_download_chunks(
         install_root.to_path_buf(),
         security.clone(),
         None,
+        verify_existing,
     );
     runtime.block_on(state.download_all_files())
 }
@@ -425,7 +451,35 @@ pub fn execute_four_step_download(
     ))?;
 
     let manifest = runtime.block_on(phase3_download_manifest(&selection, &security))?;
-    phase4_download_chunks(&manifest, &security, install_root)?;
+    phase4_download_chunks(&manifest, &security, install_root, false)?;
+    Ok(())
+}
+
+pub fn execute_targeted_download(
+    connection: &Connection,
+    plan: &DepotDownloadPlan,
+    install_root: &Path,
+    verify_existing: bool,
+) -> Result<()> {
+    if plan.depot_id == 0 || plan.manifest_id == 0 {
+        return execute_four_step_download(connection, plan, install_root);
+    }
+
+    let selection = ManifestSelection {
+        app_id: plan.app_id,
+        depot_id: plan.depot_id,
+        manifest_id: plan.manifest_id,
+        appinfo_vdf: String::new(),
+    };
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    let security = runtime.block_on(phase2_get_security_info(
+        connection,
+        plan.app_id,
+        plan.depot_id,
+    ))?;
+    let manifest = runtime.block_on(phase3_download_manifest(&selection, &security))?;
+    phase4_download_chunks(&manifest, &security, install_root, verify_existing)?;
     Ok(())
 }
 

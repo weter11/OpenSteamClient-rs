@@ -1,3 +1,4 @@
+use crate::config::{detect_steam_path, load_launcher_config};
 use crate::models::{GameLibrary, GameModel, LibraryGame, LocalGame, OwnedGame};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -55,11 +56,28 @@ pub async fn find_local_games() -> Result<Vec<LocalGame>> {
 }
 
 pub async fn scan_installed_app_paths() -> Result<HashMap<u32, String>> {
-    let mut installed = HashMap::new();
-    let libraries = parse_library_folders(default_library_file()).await?;
+    let root_path = if let Ok(cfg) = load_launcher_config().await {
+        PathBuf::from(cfg.steam_library_path)
+    } else {
+        detect_steam_path().unwrap_or_else(default_steam_root)
+    };
 
-    for library in libraries {
-        let steamapps = library.join("steamapps");
+    scan_library(root_path).await
+}
+
+pub async fn scan_library(root_path: PathBuf) -> Result<HashMap<u32, String>> {
+    let mut installed = HashMap::new();
+    let mut libraries = vec![root_path.clone()];
+
+    let library_folders_path = root_path.join("steamapps").join("libraryfolders.vdf");
+    let extra_libraries = parse_library_folders(library_folders_path).await?;
+    libraries.extend(extra_libraries);
+
+    libraries.sort();
+    libraries.dedup();
+
+    for library_root in libraries {
+        let steamapps = library_root.join("steamapps");
         if !steamapps.exists() {
             continue;
         }
@@ -83,7 +101,7 @@ pub async fn scan_installed_app_paths() -> Result<HashMap<u32, String>> {
     Ok(installed)
 }
 
-fn steam_root() -> PathBuf {
+fn default_steam_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(program_files_x86) = std::env::var("PROGRAMFILES(X86)") {
@@ -97,6 +115,9 @@ fn steam_root() -> PathBuf {
 
     #[cfg(not(target_os = "windows"))]
     {
+        if let Some(detected) = detect_steam_path() {
+            return detected;
+        }
         directories::BaseDirs::new()
             .map(|d| d.home_dir().to_path_buf())
             .unwrap_or_else(|| {
@@ -104,10 +125,6 @@ fn steam_root() -> PathBuf {
             })
             .join(".steam/steam")
     }
-}
-
-fn default_library_file() -> PathBuf {
-    steam_root().join("steamapps/libraryfolders.vdf")
 }
 
 fn is_app_manifest(path: &Path) -> bool {
@@ -185,6 +202,8 @@ pub fn build_game_library(
             playtime_forever_minutes: Some(owned_game.playtime_forever_minutes),
             is_installed: install_path.is_some(),
             install_path,
+            local_manifest_ids: owned_game.local_manifest_ids,
+            update_available: owned_game.update_available,
         });
     }
 
@@ -199,6 +218,8 @@ pub fn build_game_library(
             playtime_forever_minutes: None,
             is_installed: true,
             install_path: Some(install_path),
+            local_manifest_ids: HashMap::new(),
+            update_available: false,
         });
     }
 
