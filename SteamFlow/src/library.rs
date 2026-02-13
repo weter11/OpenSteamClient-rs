@@ -85,7 +85,12 @@ pub async fn scan_library(root_path: &Path) -> Result<HashMap<u32, PathBuf>> {
     let mut libraries = vec![root_path.to_path_buf()];
 
     let library_folders_path = root_path.join("steamapps").join("libraryfolders.vdf");
-    let extra_libraries = parse_library_folders(library_folders_path).await?;
+    let extra_libraries = parse_library_folders(library_folders_path)
+        .await
+        .unwrap_or_else(|e| {
+            println!("Warning: Could not parse libraryfolders.vdf: {}", e);
+            Vec::new()
+        });
     libraries.extend(extra_libraries);
 
     libraries.sort();
@@ -107,8 +112,12 @@ pub async fn scan_library(root_path: &Path) -> Result<HashMap<u32, PathBuf>> {
                 continue;
             }
 
-            if let Some((app_id, install_dir)) = parse_app_manifest_install_path(&path).await? {
-                installed.insert(app_id, install_dir);
+            match parse_app_manifest_install_path(&path).await {
+                Ok(Some((app_id, install_dir))) => {
+                    installed.insert(app_id, install_dir);
+                }
+                Ok(None) => {}
+                Err(e) => println!("Skipping bad manifest {:?}: {}", path, e),
             }
         }
     }
