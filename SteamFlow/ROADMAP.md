@@ -17,9 +17,9 @@
 1. ✅ SteamFlow uses steam-vent 0.4.2 full auth pipeline, including persisted sessions.
 2. ✅ Improved Steam Guard UX with confirmation-type specific hints.
 3. ✅ Integrated 4-phase download pipeline logic (`manifest id -> security -> manifest -> chunks`).
-4. Improve download UI with real-time progress reporting and better error handling.
-5. Integrate PICS metadata fetch into the main `SteamClient` launch flow.
-6. Add per-game launch profiles (env vars, custom args, compat tool preset).
-7. Add settings view for Proton runtime and Steam library path discovery.
+4. [x] Improve download UI with real-time progress reporting and better error handling.
+5. [x] Integrate PICS metadata fetch into the main `SteamClient` launch flow.
+6. [ ] Add per-game launch profiles (env vars, custom args, compat tool preset).
+7. [x] Add settings view for Proton runtime and Steam library path discovery.
 8. Extend CI to publish signed .deb artifacts from tags.
 9. [x] Implement Steam Cloud Sync (Enumerate/Download/Upload).

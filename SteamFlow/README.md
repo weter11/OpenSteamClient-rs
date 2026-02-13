@@ -27,6 +27,7 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 - Local install scan from `steamapps/libraryfolders.vdf` and `appmanifest_*.acf`.
 - VDF parsing now uses `keyvalues-serde` models (no line-based fallback parsing).
 - Unified `GameLibrary` with per-game install status.
+- **Steam Cloud Sync**: Automatic sync-down before launch and sync-up after game exit (if enabled in settings).
 
 ## GUI
 - Integrated authentication panel (account/password + optional Steam Guard code).
@@ -40,7 +41,7 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
   - not installed -> queue install/download pipeline skeleton
 
 ## Launch flow
-- Product metadata lookup through PICS (Implementation in `src/download_pipeline.rs` but integration in `SteamClient::get_launch_info` is still pending).
+- Product metadata lookup through PICS is integrated into `SteamClient::get_launch_info`.
 - Linux-first launch target selection, then Windows fallback (Proton path required).
 
 ## Run
@@ -54,6 +55,4 @@ cargo run --manifest-path SteamFlow/Cargo.toml
   2. **Get Security Info**: Request depot decryption keys + CDN server list and auth tokens.
   3. **Download/Decode Manifest**: Fetch manifest from CDN and decode the proprietary protobuf-based format (supporting raw, Gzip, and Xz).
   4. **Chunk Download Loop**: Concurrent download of file chunks, followed by AES-256-CBC decryption and decompression.
-- The UI integration is currently minimal and drives a staged download into a temporary directory.
-
->>>>>>> c#-remake
+- The UI integration drives a staged download into a temporary or configured library directory.
