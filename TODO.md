@@ -23,9 +23,6 @@
   - Simple friends list.
   - Online/Offline status.
   - Chat support.
-- [ ] **Steam Cloud**
-  - Sync game saves on launch/exit.
-  - Conflict resolution UI.
 - [ ] **Workshop Support**
   - View subscribed items.
   - Simple enable/disable mod management.
@@ -52,3 +49,8 @@
   - Add tests for download pipeline state machine.
 - [ ] **Modularization**
   - Split `ui.rs` into smaller components (Sidebar, GameView, Auth, etc.).
+
+## Done
+- [x] **Steam Cloud**
+  - Sync game saves on launch/exit.
+  - [ ] Conflict resolution UI.

@@ -20,16 +20,16 @@ SteamFlow is currently in alpha. We are actively working on reaching feature par
   - [x] Display game covers (automated caching)
   - [x] Basic game launching
 - [ ] **Installation & Updates**
-  - [x] Download pipeline (WIP)
-  - [ ] Update management
+  - [x] Download pipeline
+  - [x] Update management
   - [ ] Uninstall support
 - [ ] **Features**
   - [ ] Search bar
   - [ ] Collections / Categorization
   - [ ] Friends list & Chat
-  - [ ] Steam Cloud integration
+  - [x] Steam Cloud integration
   - [ ] Workshop management
-  - [ ] Proton/Wine integration improvements
+  - [x] Proton/Wine integration improvements
   - [ ] Depot browser (Download specific builds/files)
 
 # Getting Started
