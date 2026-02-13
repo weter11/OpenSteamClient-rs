@@ -1,8 +1,13 @@
+use crate::cloud_sync::{default_cloud_root, CloudClient};
 use crate::cm_list::get_cm_endpoints;
-use crate::config::{load_session, save_session};
+use crate::config::{
+    library_cache_path, load_launcher_config, load_library_cache, load_session, save_library_cache,
+    save_session,
+};
 use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
 use crate::models::{
     DownloadProgress, DownloadProgressState, LibraryGame, OwnedGame, SessionState, SteamGuardReq,
+    UserProfile,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -10,6 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::time::Instant;
 
 use steam_vent::auth::{
@@ -36,6 +42,7 @@ enum LoginState {
     AwaitingPollResult,
     AwaitingAccessTokenLogon,
     Complete,
+    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +65,7 @@ pub struct ConfirmationPrompt {
     pub details: String,
 }
 
+#[derive(Clone)]
 pub struct SteamClient {
     connection: Option<Connection>,
     state: LoginState,
@@ -83,6 +91,10 @@ impl SteamClient {
         self.connection.is_some()
     }
 
+    pub fn is_offline(&self) -> bool {
+        self.state == LoginState::Offline
+    }
+
     pub fn pending_confirmations(&self) -> &[ConfirmationPrompt] {
         &self.pending_confirmations
     }
@@ -101,11 +113,21 @@ impl SteamClient {
     }
 
     pub async fn connect(&mut self) -> Result<()> {
-        let server_list = self.resolve_server_list().await?;
-        self.active_cm = Some(server_list.pick());
-        self.connected_at = Some(Instant::now());
-        self.state = LoginState::Connected;
-        Ok(())
+        match self.resolve_server_list().await {
+            Ok(server_list) => {
+                self.active_cm = Some(server_list.pick());
+                self.connected_at = Some(Instant::now());
+                self.state = LoginState::Connected;
+                Ok(())
+            }
+            Err(err) => {
+                if self.try_enter_offline_mode().await? {
+                    tracing::warn!("Steam unavailable; entering offline mode");
+                    return Ok(());
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn resolve_server_list(&mut self) -> Result<ServerList> {
@@ -137,6 +159,16 @@ impl SteamClient {
         }
     }
 
+    async fn try_enter_offline_mode(&mut self) -> Result<bool> {
+        let cache_path = library_cache_path()?;
+        if cache_path.exists() {
+            self.state = LoginState::Offline;
+            self.connection = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn invalidate_session(&mut self) {
         self.connection = None;
         self.state = LoginState::Connected;
@@ -164,6 +196,9 @@ impl SteamClient {
             .ok_or_else(|| anyhow!("no persisted refresh_token found"))?;
 
         self.connect().await?;
+        if self.is_offline() {
+            bail!("offline mode: using cached library");
+        }
         self.state = LoginState::AwaitingAccessTokenLogon;
 
         let server_list = self.resolve_server_list().await?;
@@ -188,6 +223,9 @@ impl SteamClient {
         guard_code: Option<String>,
     ) -> Result<SessionState> {
         self.connect().await?;
+        if self.is_offline() {
+            bail!("offline mode: using cached library");
+        }
 
         self.state = LoginState::AwaitingCredentialSession;
         let server_list = self.resolve_server_list().await?;
@@ -264,9 +302,14 @@ impl SteamClient {
             .cloned()
             .context("steam connection not initialized")?;
 
-        let install_dir = std::env::temp_dir()
-            .join("steamflow_downloads")
-            .join(appid.to_string());
+        let install_dir =
+            if let Ok(cfg) = tokio::runtime::Handle::current().block_on(load_launcher_config()) {
+                PathBuf::from(cfg.steam_library_path).join(appid.to_string())
+            } else {
+                std::env::temp_dir()
+                    .join("steamflow_downloads")
+                    .join(appid.to_string())
+            };
         let (tx, rx) = tokio::sync::mpsc::channel(128);
 
         tokio::task::spawn(async move {
@@ -366,14 +409,134 @@ impl SteamClient {
                     game.name().to_string()
                 },
                 playtime_forever_minutes: game.playtime_forever() as u32,
+                local_manifest_ids: HashMap::new(),
+                update_available: false,
             });
         }
 
+        save_library_cache(&owned).await.ok();
         Ok(owned)
     }
 
     pub async fn refresh_owned_games(&mut self, _session: &SessionState) -> Result<Vec<OwnedGame>> {
         self.fetch_owned_games().await
+    }
+
+    pub async fn load_cached_owned_games(&self) -> Result<Vec<OwnedGame>> {
+        load_library_cache().await
+    }
+
+    pub async fn check_for_updates(&self, games: &mut [LibraryGame]) -> Result<()> {
+        for game in games.iter_mut() {
+            game.update_available = false;
+            game.local_manifest_ids.clear();
+
+            if !game.is_installed {
+                continue;
+            }
+
+            let local = self.local_manifest_ids(game)?;
+            game.local_manifest_ids = local.clone();
+
+            if self.is_offline() || self.connection.is_none() {
+                continue;
+            }
+
+            let remote = self
+                .remote_manifest_ids(game.app_id)
+                .await
+                .unwrap_or_default();
+            if remote.is_empty() {
+                continue;
+            }
+
+            game.update_available = remote.iter().any(|(depot, remote_manifest)| {
+                local.get(depot).copied().unwrap_or_default() != *remote_manifest
+            });
+        }
+
+        Ok(())
+    }
+
+    fn local_manifest_ids(&self, game: &LibraryGame) -> Result<HashMap<u64, u64>> {
+        let install_path = match &game.install_path {
+            Some(path) => PathBuf::from(path),
+            None => return Ok(HashMap::new()),
+        };
+
+        let steamapps = match install_path.parent().and_then(|p| p.parent()) {
+            Some(path) => path.to_path_buf(),
+            None => return Ok(HashMap::new()),
+        };
+
+        let manifest_path = steamapps.join(format!("appmanifest_{}.acf", game.app_id));
+        if !manifest_path.exists() {
+            return Ok(HashMap::new());
+        }
+
+        let raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+        Ok(parse_installed_depots_from_acf(&raw))
+    }
+
+    async fn remote_manifest_ids(&self, appid: u32) -> Result<HashMap<u64, u64>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+
+        let mut request = CMsgClientPICSProductInfoRequest::new();
+        request
+            .apps
+            .push(cmsg_client_picsproduct_info_request::AppInfo {
+                appid: Some(appid),
+                ..Default::default()
+            });
+
+        let response: CMsgClientPICSProductInfoResponse = connection
+            .job(request)
+            .await
+            .context("failed requesting appinfo product info for update metadata")?;
+
+        let app = response
+            .apps
+            .iter()
+            .find(|entry| entry.appid() == appid)
+            .ok_or_else(|| anyhow!("missing appinfo payload for app {appid}"))?;
+
+        let raw_vdf = String::from_utf8_lossy(app.buffer()).to_string();
+        Ok(parse_remote_depot_manifests_from_vdf(&raw_vdf))
+    }
+
+    pub async fn get_user_profile(&self, current_library_len: usize) -> Result<UserProfile> {
+        let persisted = load_session().await.unwrap_or_default();
+        let account_name = persisted
+            .account_name
+            .unwrap_or_else(|| "Unknown User".to_string());
+
+        if self.is_offline() {
+            let cached_games = load_library_cache().await.unwrap_or_default();
+            return Ok(UserProfile {
+                steam_id: persisted.steam_id.unwrap_or_default(),
+                account_name,
+                game_count: cached_games.len(),
+                is_online: false,
+            });
+        }
+
+        let steam_id = self
+            .connection
+            .as_ref()
+            .map(|connection| u64::from(connection.steam_id()))
+            .or(persisted.steam_id)
+            .unwrap_or_default();
+
+        Ok(UserProfile {
+            steam_id,
+            account_name,
+            game_count: current_library_len,
+            is_online: true,
+        })
     }
 
     pub async fn get_launch_info(&mut self, appid: u32) -> Result<LaunchInfo> {
@@ -417,12 +580,42 @@ impl SteamClient {
     ) -> Result<LaunchInfo> {
         let launch_info = self.get_launch_info(app.app_id).await?;
 
+        let launcher_config = load_launcher_config().await.unwrap_or_default();
         let chosen_proton_path = match launch_info.target {
             LaunchTarget::NativeLinux => None,
-            LaunchTarget::WindowsProton => proton_path,
+            LaunchTarget::WindowsProton => {
+                proton_path.or(Some(launcher_config.proton_version.as_str()))
+            }
         };
 
-        self.launch_game(app, &launch_info, chosen_proton_path)?;
+        let cloud_enabled = launcher_config.enable_cloud_sync && !self.is_offline();
+        let mut cloud_client = None;
+        let mut local_root = None;
+
+        if cloud_enabled {
+            let client = CloudClient::new(
+                self.connection
+                    .as_ref()
+                    .cloned()
+                    .context("steam connection not initialized")?,
+            );
+            let root = default_cloud_root(client.steam_id(), app.app_id)?;
+            tracing::info!(appid = app.app_id, path = %root.display(), "Syncing Cloud...");
+            client.sync_down(app.app_id, &root).await?;
+            cloud_client = Some(client);
+            local_root = Some(root);
+        }
+
+        let mut child = self.spawn_game_process(app, &launch_info, chosen_proton_path)?;
+        child
+            .wait()
+            .context("failed waiting for game process exit")?;
+
+        if let (Some(client), Some(root)) = (cloud_client.as_ref(), local_root.as_ref()) {
+            client.sync_up(app.app_id, root).await?;
+            tracing::info!(appid = app.app_id, "Upload Complete");
+        }
+
         Ok(launch_info)
     }
 
@@ -432,6 +625,16 @@ impl SteamClient {
         launch_info: &LaunchInfo,
         proton_path: Option<&str>,
     ) -> Result<()> {
+        self.spawn_game_process(app, launch_info, proton_path)?;
+        Ok(())
+    }
+
+    fn spawn_game_process(
+        &self,
+        app: &LibraryGame,
+        launch_info: &LaunchInfo,
+        proton_path: Option<&str>,
+    ) -> Result<std::process::Child> {
         let install_dir = PathBuf::from(
             app.install_path
                 .clone()
@@ -455,21 +658,38 @@ impl SteamClient {
                 };
                 cmd.env("LD_LIBRARY_PATH", new_ld);
 
-                cmd.spawn().context("failed to spawn native linux game")?;
+                return cmd.spawn().context("failed to spawn native linux game");
             }
             LaunchTarget::WindowsProton => {
                 let proton = proton_path
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("proton path is required for Windows launch"))?;
 
+                let launcher_config = match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => handle.block_on(load_launcher_config()).unwrap_or_default(),
+                    Err(_) => crate::config::LauncherConfig::default(),
+                };
+
+                let compat_data_path = if launcher_config.use_shared_compat_data {
+                    PathBuf::from(launcher_config.steam_library_path)
+                        .join("steamapps/compatdata")
+                        .join(app.app_id.to_string())
+                } else {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home)
+                        .join(".local/share/SteamFlow/compatdata")
+                        .join(app.app_id.to_string())
+                };
+                std::fs::create_dir_all(&compat_data_path)
+                    .with_context(|| format!("failed creating {}", compat_data_path.display()))?;
+
                 let mut cmd = Command::new(proton);
                 cmd.arg("run").arg(&executable).args(args);
                 cmd.env("SteamAppId", app.app_id.to_string());
-                cmd.spawn().context("failed to spawn proton game")?;
+                cmd.env("STEAM_COMPAT_DATA_PATH", compat_data_path);
+                return cmd.spawn().context("failed to spawn proton game");
             }
         }
-
-        Ok(())
     }
 }
 
@@ -562,6 +782,108 @@ struct ProductLaunchEntry {
     arguments: Option<String>,
     #[serde(default)]
     oslist: Option<String>,
+}
+
+fn parse_installed_depots_from_acf(raw: &str) -> HashMap<u64, u64> {
+    let mut manifests = HashMap::new();
+    let mut in_installed_depots = false;
+    let mut current_depot: Option<u64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"InstalledDepots\"") {
+            in_installed_depots = true;
+            continue;
+        }
+
+        if !in_installed_depots {
+            continue;
+        }
+
+        if trimmed == "}" {
+            if current_depot.is_some() {
+                current_depot = None;
+                continue;
+            }
+            break;
+        }
+
+        let quoted = extract_quoted_values(trimmed);
+        if quoted.len() == 1 {
+            if let Ok(depot_id) = u64::from_str(&quoted[0]) {
+                current_depot = Some(depot_id);
+            }
+        } else if quoted.len() >= 2 && quoted[0] == "manifest" && current_depot.is_some() {
+            if let Ok(manifest) = u64::from_str(&quoted[1]) {
+                manifests.insert(current_depot.unwrap_or_default(), manifest);
+            }
+        }
+    }
+
+    manifests
+}
+
+fn parse_remote_depot_manifests_from_vdf(raw: &str) -> HashMap<u64, u64> {
+    let mut manifests = HashMap::new();
+    let mut in_depots = false;
+    let mut current_depot: Option<u64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"depots\"") {
+            in_depots = true;
+            continue;
+        }
+
+        if !in_depots {
+            continue;
+        }
+
+        if trimmed == "}" {
+            current_depot = None;
+            continue;
+        }
+
+        let quoted = extract_quoted_values(trimmed);
+        if quoted.is_empty() {
+            continue;
+        }
+
+        if quoted.len() == 1 {
+            if let Ok(depot_id) = u64::from_str(&quoted[0]) {
+                current_depot = Some(depot_id);
+            }
+        } else if quoted.len() >= 2
+            && (quoted[0] == "public" || quoted[0] == "manifest")
+            && current_depot.is_some()
+        {
+            if let Ok(manifest) = u64::from_str(&quoted[1]) {
+                manifests.insert(current_depot.unwrap_or_default(), manifest);
+            }
+        }
+    }
+
+    manifests
+}
+
+fn extract_quoted_values(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_quote = false;
+    let mut current = String::new();
+    for ch in line.chars() {
+        if ch == '"' {
+            if in_quote {
+                out.push(current.clone());
+                current.clear();
+            }
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            current.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

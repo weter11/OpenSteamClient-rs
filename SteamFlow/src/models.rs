@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -14,6 +15,18 @@ pub struct OwnedGame {
     pub app_id: u32,
     pub name: String,
     pub playtime_forever_minutes: u32,
+    #[serde(default)]
+    pub local_manifest_ids: HashMap<u64, u64>,
+    #[serde(default)]
+    pub update_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub steam_id: u64,
+    pub account_name: String,
+    pub game_count: usize,
+    pub is_online: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +60,10 @@ pub struct LibraryGame {
     pub playtime_forever_minutes: Option<u32>,
     pub is_installed: bool,
     pub install_path: Option<String>,
+    #[serde(default)]
+    pub local_manifest_ids: HashMap<u64, u64>,
+    #[serde(default)]
+    pub update_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

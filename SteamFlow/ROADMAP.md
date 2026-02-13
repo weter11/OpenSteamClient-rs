@@ -22,3 +22,4 @@
 6. Add per-game launch profiles (env vars, custom args, compat tool preset).
 7. Add settings view for Proton runtime and Steam library path discovery.
 8. Extend CI to publish signed .deb artifacts from tags.
+9. [x] Implement Steam Cloud Sync (Enumerate/Download/Upload).
