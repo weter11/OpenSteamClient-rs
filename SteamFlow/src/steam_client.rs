@@ -4,6 +4,7 @@ use crate::config::{
     library_cache_path, load_launcher_config, load_library_cache, load_session, save_library_cache,
     save_session,
 };
+use crate::depot_browser::{self, DepotInfo, ManifestFileEntry};
 use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
 use crate::models::{
     DownloadProgress, DownloadProgressState, LibraryGame, OwnedGame, SessionState, SteamGuardReq,
@@ -379,6 +380,85 @@ impl SteamClient {
         });
 
         Ok(rx)
+    }
+
+    pub fn uninstall_game(&self, appid: u32, delete_prefix: bool) -> Result<()> {
+        let cfg = tokio::runtime::Handle::current().block_on(load_launcher_config())?;
+        let steamapps = PathBuf::from(cfg.steam_library_path).join("steamapps");
+        let appmanifest = steamapps.join(format!("appmanifest_{appid}.acf"));
+
+        let install_dir = if appmanifest.exists() {
+            let raw = std::fs::read_to_string(&appmanifest)
+                .with_context(|| format!("failed reading {}", appmanifest.display()))?;
+            parse_installdir_from_acf(&raw)
+                .map(|dir| steamapps.join("common").join(dir))
+                .unwrap_or_else(|| steamapps.join("common").join(appid.to_string()))
+        } else {
+            steamapps.join("common").join(appid.to_string())
+        };
+
+        if install_dir.exists() {
+            std::fs::remove_dir_all(&install_dir)
+                .with_context(|| format!("failed deleting {}", install_dir.display()))?;
+        }
+
+        if appmanifest.exists() {
+            std::fs::remove_file(&appmanifest)
+                .with_context(|| format!("failed deleting {}", appmanifest.display()))?;
+        }
+
+        if delete_prefix {
+            let compat = steamapps.join("compatdata").join(appid.to_string());
+            if compat.exists() {
+                std::fs::remove_dir_all(&compat)
+                    .with_context(|| format!("failed deleting {}", compat.display()))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn fetch_depots(&self, appid: u32) -> Result<Vec<DepotInfo>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+        depot_browser::fetch_depots(connection, appid).await
+    }
+
+    pub async fn fetch_manifest_files(
+        &self,
+        appid: u32,
+        depot_id: u32,
+        manifest_ref: &str,
+    ) -> Result<Vec<ManifestFileEntry>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+        depot_browser::fetch_manifest_files(connection, appid, depot_id, manifest_ref).await
+    }
+
+    pub fn download_single_file(
+        &self,
+        appid: u32,
+        depot_id: u32,
+        manifest_ref: &str,
+        file_path: &str,
+        output_dir: &Path,
+    ) -> Result<()> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+        depot_browser::download_single_file(
+            connection,
+            appid,
+            depot_id,
+            manifest_ref,
+            file_path,
+            output_dir,
+        )
     }
 
     pub async fn fetch_owned_games(&mut self) -> Result<Vec<OwnedGame>> {
