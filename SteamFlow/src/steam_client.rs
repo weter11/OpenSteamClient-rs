@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 use std::time::Instant;
 
 use steam_vent::auth::{
@@ -408,6 +409,8 @@ impl SteamClient {
                     game.name().to_string()
                 },
                 playtime_forever_minutes: game.playtime_forever() as u32,
+                local_manifest_ids: HashMap::new(),
+                update_available: false,
             });
         }
 
@@ -421,6 +424,88 @@ impl SteamClient {
 
     pub async fn load_cached_owned_games(&self) -> Result<Vec<OwnedGame>> {
         load_library_cache().await
+    }
+
+    pub async fn check_for_updates(&self, games: &mut [LibraryGame]) -> Result<()> {
+        for game in games.iter_mut() {
+            game.update_available = false;
+            game.local_manifest_ids.clear();
+
+            if !game.is_installed {
+                continue;
+            }
+
+            let local = self.local_manifest_ids(game)?;
+            game.local_manifest_ids = local.clone();
+
+            if self.is_offline() || self.connection.is_none() {
+                continue;
+            }
+
+            let remote = self
+                .remote_manifest_ids(game.app_id)
+                .await
+                .unwrap_or_default();
+            if remote.is_empty() {
+                continue;
+            }
+
+            game.update_available = remote.iter().any(|(depot, remote_manifest)| {
+                local.get(depot).copied().unwrap_or_default() != *remote_manifest
+            });
+        }
+
+        Ok(())
+    }
+
+    fn local_manifest_ids(&self, game: &LibraryGame) -> Result<HashMap<u64, u64>> {
+        let install_path = match &game.install_path {
+            Some(path) => PathBuf::from(path),
+            None => return Ok(HashMap::new()),
+        };
+
+        let steamapps = match install_path.parent().and_then(|p| p.parent()) {
+            Some(path) => path.to_path_buf(),
+            None => return Ok(HashMap::new()),
+        };
+
+        let manifest_path = steamapps.join(format!("appmanifest_{}.acf", game.app_id));
+        if !manifest_path.exists() {
+            return Ok(HashMap::new());
+        }
+
+        let raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+        Ok(parse_installed_depots_from_acf(&raw))
+    }
+
+    async fn remote_manifest_ids(&self, appid: u32) -> Result<HashMap<u64, u64>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+
+        let mut request = CMsgClientPICSProductInfoRequest::new();
+        request
+            .apps
+            .push(cmsg_client_picsproduct_info_request::AppInfo {
+                appid: Some(appid),
+                ..Default::default()
+            });
+
+        let response: CMsgClientPICSProductInfoResponse = connection
+            .job(request)
+            .await
+            .context("failed requesting appinfo product info for update metadata")?;
+
+        let app = response
+            .apps
+            .iter()
+            .find(|entry| entry.appid() == appid)
+            .ok_or_else(|| anyhow!("missing appinfo payload for app {appid}"))?;
+
+        let raw_vdf = String::from_utf8_lossy(app.buffer()).to_string();
+        Ok(parse_remote_depot_manifests_from_vdf(&raw_vdf))
     }
 
     pub async fn get_user_profile(&self, current_library_len: usize) -> Result<UserProfile> {
@@ -580,9 +665,28 @@ impl SteamClient {
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("proton path is required for Windows launch"))?;
 
+                let launcher_config = match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => handle.block_on(load_launcher_config()).unwrap_or_default(),
+                    Err(_) => crate::config::LauncherConfig::default(),
+                };
+
+                let compat_data_path = if launcher_config.use_shared_compat_data {
+                    PathBuf::from(launcher_config.steam_library_path)
+                        .join("steamapps/compatdata")
+                        .join(app.app_id.to_string())
+                } else {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home)
+                        .join(".local/share/SteamFlow/compatdata")
+                        .join(app.app_id.to_string())
+                };
+                std::fs::create_dir_all(&compat_data_path)
+                    .with_context(|| format!("failed creating {}", compat_data_path.display()))?;
+
                 let mut cmd = Command::new(proton);
                 cmd.arg("run").arg(&executable).args(args);
                 cmd.env("SteamAppId", app.app_id.to_string());
+                cmd.env("STEAM_COMPAT_DATA_PATH", compat_data_path);
                 return cmd.spawn().context("failed to spawn proton game");
             }
         }
@@ -678,6 +782,108 @@ struct ProductLaunchEntry {
     arguments: Option<String>,
     #[serde(default)]
     oslist: Option<String>,
+}
+
+fn parse_installed_depots_from_acf(raw: &str) -> HashMap<u64, u64> {
+    let mut manifests = HashMap::new();
+    let mut in_installed_depots = false;
+    let mut current_depot: Option<u64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"InstalledDepots\"") {
+            in_installed_depots = true;
+            continue;
+        }
+
+        if !in_installed_depots {
+            continue;
+        }
+
+        if trimmed == "}" {
+            if current_depot.is_some() {
+                current_depot = None;
+                continue;
+            }
+            break;
+        }
+
+        let quoted = extract_quoted_values(trimmed);
+        if quoted.len() == 1 {
+            if let Ok(depot_id) = u64::from_str(&quoted[0]) {
+                current_depot = Some(depot_id);
+            }
+        } else if quoted.len() >= 2 && quoted[0] == "manifest" && current_depot.is_some() {
+            if let Ok(manifest) = u64::from_str(&quoted[1]) {
+                manifests.insert(current_depot.unwrap_or_default(), manifest);
+            }
+        }
+    }
+
+    manifests
+}
+
+fn parse_remote_depot_manifests_from_vdf(raw: &str) -> HashMap<u64, u64> {
+    let mut manifests = HashMap::new();
+    let mut in_depots = false;
+    let mut current_depot: Option<u64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"depots\"") {
+            in_depots = true;
+            continue;
+        }
+
+        if !in_depots {
+            continue;
+        }
+
+        if trimmed == "}" {
+            current_depot = None;
+            continue;
+        }
+
+        let quoted = extract_quoted_values(trimmed);
+        if quoted.is_empty() {
+            continue;
+        }
+
+        if quoted.len() == 1 {
+            if let Ok(depot_id) = u64::from_str(&quoted[0]) {
+                current_depot = Some(depot_id);
+            }
+        } else if quoted.len() >= 2
+            && (quoted[0] == "public" || quoted[0] == "manifest")
+            && current_depot.is_some()
+        {
+            if let Ok(manifest) = u64::from_str(&quoted[1]) {
+                manifests.insert(current_depot.unwrap_or_default(), manifest);
+            }
+        }
+    }
+
+    manifests
+}
+
+fn extract_quoted_values(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_quote = false;
+    let mut current = String::new();
+    for ch in line.chars() {
+        if ch == '"' {
+            if in_quote {
+                out.push(current.clone());
+                current.clear();
+            }
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            current.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

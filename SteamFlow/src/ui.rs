@@ -304,6 +304,9 @@ impl SteamLauncher {
                         .block_on(scan_installed_app_paths())
                         .unwrap_or_default();
                     self.library = build_game_library(cached, installed).games;
+                    let _ = self
+                        .runtime
+                        .block_on(self.client.check_for_updates(&mut self.library));
                     self.status =
                         format!("OFFLINE MODE: loaded {} cached games", self.library.len());
                     self.refresh_user_profile();
@@ -324,6 +327,9 @@ impl SteamLauncher {
             .block_on(scan_installed_app_paths())
             .unwrap_or_default();
         self.library = build_game_library(owned, installed).games;
+        let _ = self
+            .runtime
+            .block_on(self.client.check_for_updates(&mut self.library));
         self.status = format!("Library refreshed ({})", self.library.len());
         self.refresh_user_profile();
     }
@@ -556,6 +562,20 @@ impl eframe::App for SteamLauncher {
                         );
                     });
 
+                    let shield_color = if self.launcher_config.use_shared_compat_data {
+                        egui::Color32::from_rgb(220, 80, 80)
+                    } else {
+                        egui::Color32::from_rgb(80, 180, 120)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.colored_label(shield_color, "🛡️");
+                        let checkbox = ui.checkbox(
+                            &mut self.launcher_config.use_shared_compat_data,
+                            "Use Shared Steam Compatibility Data",
+                        );
+                        checkbox.on_hover_text("WARNING: Shares prefix with official Steam. Syncs saves, but may risk corruption if the launcher crashes. Uncheck to use isolated safe mode.");
+                    });
+
                     ui.label("Proton Source");
                     ui.radio_value(
                         &mut self.proton_source,
@@ -614,9 +634,23 @@ impl eframe::App for SteamLauncher {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (app_id, name) in &visible_games {
                         let selected = self.selected_app == Some(*app_id);
-                        if ui.selectable_label(selected, name).clicked() {
-                            self.selected_app = Some(*app_id);
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(selected, name).clicked() {
+                                self.selected_app = Some(*app_id);
+                            }
+                            if self
+                                .library
+                                .iter()
+                                .find(|g| g.app_id == *app_id)
+                                .map(|g| g.update_available)
+                                .unwrap_or(false)
+                            {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(66, 133, 244),
+                                    "Update Queued",
+                                );
+                            }
+                        });
                     }
                 });
             });
@@ -688,17 +722,49 @@ impl eframe::App for SteamLauncher {
 
                 ui.add_space(12.0);
                 if game.is_installed {
-                    let button = egui::Button::new(
-                        egui::RichText::new("PLAY")
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(egui::Color32::from_rgb(46, 125, 50))
-                    .min_size(egui::vec2(160.0, 42.0));
+                    ui.horizontal(|ui| {
+                        let button = egui::Button::new(
+                            egui::RichText::new("PLAY")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(46, 125, 50))
+                        .min_size(egui::vec2(160.0, 42.0));
 
-                    if ui.add(button).clicked() {
-                        self.handle_play_click(&game);
-                    }
+                        if ui.add(button).clicked() {
+                            self.handle_play_click(&game);
+                        }
+
+                        if game.update_available {
+                            let update_button = egui::Button::new(
+                                egui::RichText::new("Update")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(33, 150, 243))
+                            .min_size(egui::vec2(100.0, 42.0));
+
+                            if ui
+                                .add_enabled(!self.client.is_offline(), update_button)
+                                .clicked()
+                            {
+                                match self.client.install_game(game.app_id) {
+                                    Ok(rx) => {
+                                        self.download_receiver = Some(rx);
+                                        self.active_download_appid = Some(game.app_id);
+                                        self.status =
+                                            format!("Started update for app {}", game.app_id);
+                                    }
+                                    Err(err) => {
+                                        self.status = format!(
+                                            "Failed to start update for {}: {err}",
+                                            game.app_id
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    });
                 } else {
                     let button = egui::Button::new(
                         egui::RichText::new("INSTALL")

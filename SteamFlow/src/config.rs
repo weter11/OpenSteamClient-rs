@@ -10,6 +10,8 @@ pub struct LauncherConfig {
     pub steam_library_path: String,
     pub proton_version: String,
     pub enable_cloud_sync: bool,
+    #[serde(default)]
+    pub use_shared_compat_data: bool,
 }
 
 impl LauncherConfig {
@@ -29,6 +31,7 @@ impl Default for LauncherConfig {
             steam_library_path: format!("{home}/Games/SteamFlow"),
             proton_version: "experimental".to_string(),
             enable_cloud_sync: true,
+            use_shared_compat_data: false,
         }
     }
 }
