@@ -3,7 +3,10 @@ name: SteamFlow Rust Build
 on:
   push:
     paths:
-      - "SteamFlow/**"
+      - "src/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/rust.yaml"
   pull_request:
 
@@ -40,16 +43,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build SteamFlow (release)
-        run: cargo build --release --manifest-path SteamFlow/Cargo.toml
+        run: cargo build --release
 
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
 
       - name: Build .deb package
-        run: cargo deb --no-build --manifest-path SteamFlow/Cargo.toml
+        run: cargo deb --no-build
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
           name: steamflow-deb
-          path: SteamFlow/target/debian/*.deb
+          path: target/debian/*.deb

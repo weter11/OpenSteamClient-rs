@@ -42,7 +42,7 @@ sudo apt-get install build-essential pkg-config libssl-dev libx11-dev libxi-dev 
 ## Build and Run
 ```bash
 git clone https://github.com/OpenSteamClient/OpenSteamClient.git --recursive
-cd OpenSteamClient/SteamFlow
+cd OpenSteamClient
 cargo run --release
 ```
 

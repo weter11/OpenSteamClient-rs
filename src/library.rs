@@ -64,19 +64,18 @@ pub async fn scan_installed_app_paths() -> Result<HashMap<u32, String>> {
 }
 
 pub async fn scan_installed_app_paths_pathbuf() -> Result<HashMap<u32, PathBuf>> {
-    let config_path = if let Ok(cfg) = load_launcher_config().await {
+    let config_path = load_launcher_config().await.ok().and_then(|cfg| {
         let p = PathBuf::from(cfg.steam_library_path);
         if p.join("steamapps").exists() || p.join("Steam").join("steamapps").exists() {
             Some(p)
         } else {
             None
         }
-    } else {
-        None
-    };
+    });
 
     let root = config_path
-        .unwrap_or_else(|| detect_steam_path().unwrap_or_else(|| PathBuf::from("~/.steam/steam")));
+        .or_else(detect_steam_path)
+        .unwrap_or_else(default_steam_root);
     println!("Scanning Library Root: {:?}", root);
     scan_library(&root).await
 }
@@ -86,7 +85,12 @@ pub async fn scan_library(root_path: &Path) -> Result<HashMap<u32, PathBuf>> {
     let mut libraries = vec![root_path.to_path_buf()];
 
     let library_folders_path = root_path.join("steamapps").join("libraryfolders.vdf");
-    let extra_libraries = parse_library_folders(library_folders_path).await?;
+    let extra_libraries = parse_library_folders(library_folders_path)
+        .await
+        .unwrap_or_else(|e| {
+            println!("Warning: Could not parse libraryfolders.vdf: {}", e);
+            Vec::new()
+        });
     libraries.extend(extra_libraries);
 
     libraries.sort();
@@ -108,8 +112,12 @@ pub async fn scan_library(root_path: &Path) -> Result<HashMap<u32, PathBuf>> {
                 continue;
             }
 
-            if let Some((app_id, install_dir)) = parse_app_manifest_install_path(&path).await? {
-                installed.insert(app_id, install_dir);
+            match parse_app_manifest_install_path(&path).await {
+                Ok(Some((app_id, install_dir))) => {
+                    installed.insert(app_id, install_dir);
+                }
+                Ok(None) => {}
+                Err(e) => println!("Skipping bad manifest {:?}: {}", path, e),
             }
         }
     }

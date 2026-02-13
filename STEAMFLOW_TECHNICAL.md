@@ -48,7 +48,7 @@ Guard data is persisted through `FileGuardDataStore::user_cache()` so repeated S
 
 ## Run
 ```bash
-cargo run --manifest-path SteamFlow/Cargo.toml
+cargo run
 ```
 
 ## Install/download pipeline
