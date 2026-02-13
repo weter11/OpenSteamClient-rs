@@ -56,18 +56,34 @@ pub async fn find_local_games() -> Result<Vec<LocalGame>> {
 }
 
 pub async fn scan_installed_app_paths() -> Result<HashMap<u32, String>> {
-    let root_path = if let Ok(cfg) = load_launcher_config().await {
-        PathBuf::from(cfg.steam_library_path)
-    } else {
-        detect_steam_path().unwrap_or_else(default_steam_root)
-    };
-
-    scan_library(root_path).await
+    let path_map = scan_installed_app_paths_pathbuf().await?;
+    Ok(path_map
+        .into_iter()
+        .map(|(appid, path)| (appid, path.to_string_lossy().to_string()))
+        .collect())
 }
 
-pub async fn scan_library(root_path: PathBuf) -> Result<HashMap<u32, String>> {
+pub async fn scan_installed_app_paths_pathbuf() -> Result<HashMap<u32, PathBuf>> {
+    let config_path = if let Ok(cfg) = load_launcher_config().await {
+        let p = PathBuf::from(cfg.steam_library_path);
+        if p.join("steamapps").exists() || p.join("Steam").join("steamapps").exists() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let root = config_path
+        .unwrap_or_else(|| detect_steam_path().unwrap_or_else(|| PathBuf::from("~/.steam/steam")));
+    println!("Scanning Library Root: {:?}", root);
+    scan_library(&root).await
+}
+
+pub async fn scan_library(root_path: &Path) -> Result<HashMap<u32, PathBuf>> {
     let mut installed = HashMap::new();
-    let mut libraries = vec![root_path.clone()];
+    let mut libraries = vec![root_path.to_path_buf()];
 
     let library_folders_path = root_path.join("steamapps").join("libraryfolders.vdf");
     let extra_libraries = parse_library_folders(library_folders_path).await?;
@@ -93,7 +109,7 @@ pub async fn scan_library(root_path: PathBuf) -> Result<HashMap<u32, String>> {
             }
 
             if let Some((app_id, install_dir)) = parse_app_manifest_install_path(&path).await? {
-                installed.insert(app_id, install_dir.to_string_lossy().to_string());
+                installed.insert(app_id, install_dir);
             }
         }
     }
@@ -177,7 +193,10 @@ async fn parse_app_manifest_install_path(path: &Path) -> Result<Option<(u32, Pat
 
     let app_id = match parsed.app_state.appid.parse::<u32>() {
         Ok(v) => v,
-        Err(_) => return Ok(None),
+        Err(e) => {
+            println!("WARNING: Failed to parse appid from {:?}: {}", path, e);
+            return Ok(None);
+        }
     };
 
     let install_dir = path

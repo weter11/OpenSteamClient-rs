@@ -303,14 +303,19 @@ impl SteamClient {
             .cloned()
             .context("steam connection not initialized")?;
 
-        let install_dir =
-            if let Ok(cfg) = tokio::runtime::Handle::current().block_on(load_launcher_config()) {
-                PathBuf::from(cfg.steam_library_path).join(appid.to_string())
-            } else {
-                std::env::temp_dir()
-                    .join("steamflow_downloads")
-                    .join(appid.to_string())
-            };
+        let cfg = tokio::runtime::Handle::current().block_on(load_launcher_config())?;
+        let library_root = cfg.steam_library_path.clone();
+        let game_name = self.resolve_install_game_name(appid);
+        let install_dir = Path::new(&library_root)
+            .join("steamapps")
+            .join("common")
+            .join(&game_name);
+        std::fs::create_dir_all(&install_dir)
+            .with_context(|| format!("failed creating {}", install_dir.display()))?;
+        let manifest_path = Path::new(&library_root)
+            .join("steamapps")
+            .join(format!("appmanifest_{appid}.acf"));
+
         let (tx, rx) = tokio::sync::mpsc::channel(128);
 
         tokio::task::spawn(async move {
@@ -347,6 +352,11 @@ impl SteamClient {
 
             match result {
                 Ok(Ok(())) => {
+                    if let Err(err) =
+                        SteamClient::write_basic_appmanifest(&manifest_path, appid, &game_name)
+                    {
+                        tracing::warn!("failed writing appmanifest for {}: {}", appid, err);
+                    }
                     let _ = tx
                         .send(DownloadProgress {
                             state: DownloadProgressState::Completed,
@@ -870,6 +880,8 @@ impl SteamClient {
                 .block_on(load_launcher_config())?
                 .steam_library_path,
         )
+        .join("steamapps")
+        .join("common")
         .join(appid.to_string()))
     }
 
@@ -908,6 +920,37 @@ impl SteamClient {
             .with_context(|| format!("failed reading {}", path.display()))?;
         let rewritten = rewrite_installed_manifest_ids(&raw, new_manifest_ids);
         std::fs::write(path, rewritten)
+            .with_context(|| format!("failed writing {}", path.display()))?;
+        Ok(())
+    }
+
+    fn resolve_install_game_name(&self, appid: u32) -> String {
+        tokio::runtime::Handle::current()
+            .block_on(load_library_cache())
+            .ok()
+            .and_then(|games| {
+                games
+                    .into_iter()
+                    .find(|g| g.app_id == appid)
+                    .map(|g| g.name)
+            })
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| format!("App {appid}"))
+    }
+
+    fn write_basic_appmanifest(path: &Path, appid: u32, game_name: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed creating {}", parent.display()))?;
+        }
+
+        let installdir = sanitize_install_dir(game_name);
+        let game_name = game_name.replace('"', "");
+        let content = format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\"{appid}\"\n\t\"name\"\t\"{game_name}\"\n\t\"StateFlags\"\t\"4\"\n\t\"installdir\"\t\"{installdir}\"\n}}\n"
+        );
+
+        std::fs::write(path, content)
             .with_context(|| format!("failed writing {}", path.display()))?;
         Ok(())
     }
@@ -974,6 +1017,17 @@ impl SteamClient {
             }
         }
     }
+}
+
+fn sanitize_install_dir(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    sanitized.trim().to_string()
 }
 
 fn map_confirmation(method: &ConfirmationMethod) -> ConfirmationPrompt {
