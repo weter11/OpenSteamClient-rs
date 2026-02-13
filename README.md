@@ -3,7 +3,7 @@
 # SteamFlow
 A custom, lightweight Steam launcher and client written in Rust.
 
-SteamFlow (formerly `CustomSteamLauncher`) is the modern successor to the OpenSteamClient project, leveraging Rust for performance, safety, and a better developer experience. It uses `steam-vent` for Steam network communication and `egui` for the user interface.
+SteamFlow is the modern successor to the OpenSteamClient project, leveraging Rust for performance, safety, and a better developer experience. It uses `steam-vent` for Steam network communication and `egui` for the user interface.
 
 # Current development status
 SteamFlow is currently in alpha. We are actively working on reaching feature parity with the legacy C# version and beyond.
