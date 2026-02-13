@@ -8,8 +8,8 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 directories = "5"
-eframe = { version = "0.29", default-features = true }
-egui = "0.29"
+eframe = { version = "0.33", default-features = true }
+egui = "0.33"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 keyvalues-serde = "0.2"
 prost = "0.13"

@@ -4,6 +4,7 @@ use crate::config::{
     library_cache_path, load_launcher_config, load_library_cache, load_session, save_library_cache,
     save_session,
 };
+use crate::depot_browser::{self, DepotInfo, ManifestFileEntry};
 use crate::download_pipeline::{self, DepotDownloadPlan, DepotPlatform};
 use crate::models::{
     DownloadProgress, DownloadProgressState, LibraryGame, OwnedGame, SessionState, SteamGuardReq,
@@ -381,6 +382,85 @@ impl SteamClient {
         Ok(rx)
     }
 
+    pub fn uninstall_game(&self, appid: u32, delete_prefix: bool) -> Result<()> {
+        let cfg = tokio::runtime::Handle::current().block_on(load_launcher_config())?;
+        let steamapps = PathBuf::from(cfg.steam_library_path).join("steamapps");
+        let appmanifest = steamapps.join(format!("appmanifest_{appid}.acf"));
+
+        let install_dir = if appmanifest.exists() {
+            let raw = std::fs::read_to_string(&appmanifest)
+                .with_context(|| format!("failed reading {}", appmanifest.display()))?;
+            parse_installdir_from_acf(&raw)
+                .map(|dir| steamapps.join("common").join(dir))
+                .unwrap_or_else(|| steamapps.join("common").join(appid.to_string()))
+        } else {
+            steamapps.join("common").join(appid.to_string())
+        };
+
+        if install_dir.exists() {
+            std::fs::remove_dir_all(&install_dir)
+                .with_context(|| format!("failed deleting {}", install_dir.display()))?;
+        }
+
+        if appmanifest.exists() {
+            std::fs::remove_file(&appmanifest)
+                .with_context(|| format!("failed deleting {}", appmanifest.display()))?;
+        }
+
+        if delete_prefix {
+            let compat = steamapps.join("compatdata").join(appid.to_string());
+            if compat.exists() {
+                std::fs::remove_dir_all(&compat)
+                    .with_context(|| format!("failed deleting {}", compat.display()))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn fetch_depots(&self, appid: u32) -> Result<Vec<DepotInfo>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+        depot_browser::fetch_depots(connection, appid).await
+    }
+
+    pub async fn fetch_manifest_files(
+        &self,
+        appid: u32,
+        depot_id: u32,
+        manifest_ref: &str,
+    ) -> Result<Vec<ManifestFileEntry>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+        depot_browser::fetch_manifest_files(connection, appid, depot_id, manifest_ref).await
+    }
+
+    pub fn download_single_file(
+        &self,
+        appid: u32,
+        depot_id: u32,
+        manifest_ref: &str,
+        file_path: &str,
+        output_dir: &Path,
+    ) -> Result<()> {
+        let connection = self
+            .connection
+            .as_ref()
+            .context("steam connection not initialized")?;
+        depot_browser::download_single_file(
+            connection,
+            appid,
+            depot_id,
+            manifest_ref,
+            file_path,
+            output_dir,
+        )
+    }
+
     pub async fn fetch_owned_games(&mut self) -> Result<Vec<OwnedGame>> {
         let connection = self
             .connection
@@ -629,6 +709,209 @@ impl SteamClient {
         Ok(())
     }
 
+    pub fn update_game(&self, appid: u32) -> Result<Receiver<DownloadProgress>> {
+        self.start_manifest_download(appid, false)
+    }
+
+    pub fn verify_game(&self, appid: u32) -> Result<Receiver<DownloadProgress>> {
+        self.start_manifest_download(appid, true)
+    }
+
+    fn start_manifest_download(
+        &self,
+        appid: u32,
+        smart_verify_existing: bool,
+    ) -> Result<Receiver<DownloadProgress>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .cloned()
+            .context("steam connection not initialized")?;
+
+        let install_root = self.install_root_for_app(appid)?;
+        let manifest_path = self.appmanifest_path(appid)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+
+        let local_manifests = self.local_manifest_ids_for_appid(appid).unwrap_or_default();
+
+        tokio::task::spawn(async move {
+            let _ = tx
+                .send(DownloadProgress {
+                    state: DownloadProgressState::Queued,
+                    bytes_downloaded: 0,
+                    total_bytes: 0,
+                    current_file: if smart_verify_existing {
+                        "verifying installed chunks".to_string()
+                    } else {
+                        "resolving latest manifest".to_string()
+                    },
+                })
+                .await;
+
+            let remote_manifests = if smart_verify_existing {
+                local_manifests.clone()
+            } else {
+                SteamClient::remote_manifest_ids_static(&connection, appid)
+                    .await
+                    .unwrap_or_default()
+            };
+
+            let selected = if smart_verify_existing {
+                local_manifests.iter().next().map(|(d, m)| (*d as u32, *m))
+            } else {
+                remote_manifests.iter().next().map(|(d, m)| (*d as u32, *m))
+            };
+
+            let Some((depot_id, manifest_id)) = selected else {
+                let _ = tx
+                    .send(DownloadProgress {
+                        state: DownloadProgressState::Failed,
+                        bytes_downloaded: 0,
+                        total_bytes: 0,
+                        current_file: "no manifest/depot available for download".to_string(),
+                    })
+                    .await;
+                return;
+            };
+
+            let result = tokio::task::spawn_blocking(move || {
+                download_pipeline::execute_download_with_manifest_id(
+                    &connection,
+                    appid,
+                    depot_id,
+                    manifest_id,
+                    &install_root,
+                    smart_verify_existing,
+                )
+            })
+            .await;
+
+            match result {
+                Ok(Ok(())) => {
+                    if !smart_verify_existing {
+                        let _ = SteamClient::write_manifest_ids_at_path(
+                            &manifest_path,
+                            &remote_manifests,
+                        );
+                    }
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Completed,
+                            bytes_downloaded: 1,
+                            total_bytes: 1,
+                            current_file: if smart_verify_existing {
+                                "verify completed".to_string()
+                            } else {
+                                "update completed".to_string()
+                            },
+                        })
+                        .await;
+                }
+                Ok(Err(err)) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Failed,
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            current_file: err.to_string(),
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(DownloadProgress {
+                            state: DownloadProgressState::Failed,
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            current_file: format!("download task join failure: {err}"),
+                        })
+                        .await;
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    fn appmanifest_path(&self, appid: u32) -> Result<PathBuf> {
+        let cfg = tokio::runtime::Handle::current().block_on(load_launcher_config())?;
+        Ok(PathBuf::from(cfg.steam_library_path)
+            .join("steamapps")
+            .join(format!("appmanifest_{appid}.acf")))
+    }
+
+    fn local_manifest_ids_for_appid(&self, appid: u32) -> Result<HashMap<u64, u64>> {
+        let manifest_path = self.appmanifest_path(appid)?;
+        if !manifest_path.exists() {
+            return Ok(HashMap::new());
+        }
+        let raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+        Ok(parse_installed_depots_from_acf(&raw))
+    }
+
+    fn install_root_for_app(&self, appid: u32) -> Result<PathBuf> {
+        let manifest_path = self.appmanifest_path(appid)?;
+        let steamapps = manifest_path
+            .parent()
+            .ok_or_else(|| anyhow!("invalid steamapps path for app {appid}"))?
+            .to_path_buf();
+
+        if manifest_path.exists() {
+            let raw = std::fs::read_to_string(&manifest_path)
+                .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+            if let Some(installdir) = parse_installdir_from_acf(&raw) {
+                return Ok(steamapps.join("common").join(installdir));
+            }
+        }
+
+        Ok(PathBuf::from(
+            tokio::runtime::Handle::current()
+                .block_on(load_launcher_config())?
+                .steam_library_path,
+        )
+        .join(appid.to_string()))
+    }
+
+    async fn remote_manifest_ids_static(
+        connection: &Connection,
+        appid: u32,
+    ) -> Result<HashMap<u64, u64>> {
+        let mut request = CMsgClientPICSProductInfoRequest::new();
+        request
+            .apps
+            .push(cmsg_client_picsproduct_info_request::AppInfo {
+                appid: Some(appid),
+                ..Default::default()
+            });
+
+        let response: CMsgClientPICSProductInfoResponse = connection
+            .job(request)
+            .await
+            .context("failed requesting appinfo product info for update metadata")?;
+
+        let app = response
+            .apps
+            .iter()
+            .find(|entry| entry.appid() == appid)
+            .ok_or_else(|| anyhow!("missing appinfo payload for app {appid}"))?;
+
+        let raw_vdf = String::from_utf8_lossy(app.buffer()).to_string();
+        Ok(parse_remote_depot_manifests_from_vdf(&raw_vdf))
+    }
+
+    fn write_manifest_ids_at_path(path: &Path, new_manifest_ids: &HashMap<u64, u64>) -> Result<()> {
+        if !path.exists() || new_manifest_ids.is_empty() {
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        let rewritten = rewrite_installed_manifest_ids(&raw, new_manifest_ids);
+        std::fs::write(path, rewritten)
+            .with_context(|| format!("failed writing {}", path.display()))?;
+        Ok(())
+    }
+
     fn spawn_game_process(
         &self,
         app: &LibraryGame,
@@ -782,6 +1065,69 @@ struct ProductLaunchEntry {
     arguments: Option<String>,
     #[serde(default)]
     oslist: Option<String>,
+}
+
+fn parse_installdir_from_acf(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let quoted = extract_quoted_values(line.trim());
+        if quoted.len() >= 2 && quoted[0] == "installdir" {
+            return Some(quoted[1].clone());
+        }
+    }
+    None
+}
+
+fn rewrite_installed_manifest_ids(raw: &str, updated: &HashMap<u64, u64>) -> String {
+    let mut out = Vec::new();
+    let mut in_installed_depots = false;
+    let mut current_depot: Option<u64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.contains("\"InstalledDepots\"") {
+            in_installed_depots = true;
+            out.push(line.to_string());
+            continue;
+        }
+
+        if in_installed_depots && trimmed == "}" {
+            if current_depot.is_some() {
+                current_depot = None;
+                out.push(line.to_string());
+                continue;
+            }
+            in_installed_depots = false;
+            out.push(line.to_string());
+            continue;
+        }
+
+        if in_installed_depots {
+            let quoted = extract_quoted_values(trimmed);
+            if quoted.len() == 1 {
+                current_depot = quoted[0].parse::<u64>().ok();
+                out.push(line.to_string());
+                continue;
+            }
+
+            if quoted.len() >= 2 && quoted[0] == "manifest" {
+                if let Some(depot_id) = current_depot {
+                    if let Some(new_manifest) = updated.get(&depot_id) {
+                        let indent = line
+                            .chars()
+                            .take_while(|ch| ch.is_whitespace())
+                            .collect::<String>();
+                        out.push(format!(r#"{indent}"manifest"	"{new_manifest}""#));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(line.to_string());
+    }
+
+    format!("{}\n", out.join("\n"))
 }
 
 fn parse_installed_depots_from_acf(raw: &str) -> HashMap<u64, u64> {

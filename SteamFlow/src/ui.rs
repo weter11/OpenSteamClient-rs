@@ -1,6 +1,7 @@
 use crate::config::{
     load_launcher_config, opensteam_image_cache_dir, save_launcher_config, LauncherConfig,
 };
+use crate::depot_browser::{DepotInfo, ManifestFileEntry};
 use crate::install::{InstallPipeline, InstallStage, ProgressEvent};
 use crate::library::{build_game_library, scan_installed_app_paths};
 use crate::models::{
@@ -22,6 +23,23 @@ enum ProtonSource {
     Custom,
 }
 
+#[derive(Debug, Clone)]
+struct UninstallModalState {
+    app_id: u32,
+    game_name: String,
+    delete_prefix: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DepotBrowserState {
+    app_id: u32,
+    game_name: String,
+    depots: Vec<DepotInfo>,
+    selected_depot: Option<u32>,
+    manifest_input: String,
+    files: Vec<ManifestFileEntry>,
+}
+
 pub struct SteamLauncher {
     runtime: Runtime,
     pub client: SteamClient,
@@ -32,6 +50,7 @@ pub struct SteamLauncher {
     image_rx: Receiver<(AppId, String)>,
     selected_app: Option<AppId>,
     show_installed_only: bool,
+    search_text: String,
     proton_path_for_windows: String,
     status: String,
     auth_username: String,
@@ -51,6 +70,8 @@ pub struct SteamLauncher {
     steam_protons: Vec<String>,
     custom_protons: Vec<String>,
     user_profile: Option<UserProfile>,
+    uninstall_modal: Option<UninstallModalState>,
+    depot_browser: Option<DepotBrowserState>,
 }
 
 impl SteamLauncher {
@@ -72,6 +93,7 @@ impl SteamLauncher {
             image_rx,
             selected_app: None,
             show_installed_only: false,
+            search_text: String::new(),
             proton_path_for_windows: String::new(),
             status: if authenticated {
                 "Ready".to_string()
@@ -95,6 +117,8 @@ impl SteamLauncher {
             steam_protons,
             custom_protons,
             user_profile,
+            uninstall_modal: None,
+            depot_browser: None,
         }
     }
 
@@ -102,6 +126,12 @@ impl SteamLauncher {
         self.library
             .iter()
             .filter(|g| !self.show_installed_only || g.is_installed)
+            .filter(|g| {
+                self.search_text.trim().is_empty()
+                    || g.name
+                        .to_ascii_lowercase()
+                        .contains(&self.search_text.to_ascii_lowercase())
+            })
             .collect()
     }
 
@@ -148,14 +178,33 @@ impl SteamLauncher {
 
             let path = cache_dir.join(format!("{appid}_library_600x900.jpg"));
             if tokio::fs::metadata(&path).await.is_err() {
-                let url = format!(
-                    "https://steamcdn-a.akamaihd.net/steam/apps/{appid}/library_600x900.jpg"
-                );
+                let candidates = [
+                    (
+                        format!(
+                            "https://steamcdn-a.akamaihd.net/steam/apps/{appid}/library_600x900.jpg"
+                        ),
+                        path.clone(),
+                    ),
+                    (
+                        format!("https://steamcdn-a.akamaihd.net/steam/apps/{appid}/header.jpg"),
+                        cache_dir.join(format!("{appid}_header.jpg")),
+                    ),
+                    (
+                        format!("https://steamcdn-a.akamaihd.net/steam/apps/{appid}/portrait.png"),
+                        cache_dir.join(format!("{appid}_portrait.png")),
+                    ),
+                ];
 
-                if let Ok(response) = reqwest::get(url).await {
-                    if response.status().is_success() {
-                        if let Ok(bytes) = response.bytes().await {
-                            let _ = tokio::fs::write(&path, bytes).await;
+                for (url, target_path) in candidates {
+                    if let Ok(response) = reqwest::get(url).await {
+                        if response.status().is_success() {
+                            if let Ok(bytes) = response.bytes().await {
+                                if tokio::fs::write(&target_path, bytes).await.is_ok() {
+                                    let _ =
+                                        tx.send((appid, target_path.to_string_lossy().to_string()));
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
@@ -403,6 +452,217 @@ impl SteamLauncher {
         });
     }
 
+    fn open_uninstall_modal(&mut self, game: &LibraryGame) {
+        self.uninstall_modal = Some(UninstallModalState {
+            app_id: game.app_id,
+            game_name: game.name.clone(),
+            delete_prefix: false,
+        });
+    }
+
+    fn open_depot_browser(&mut self, game: &LibraryGame) {
+        let depots = self.runtime.block_on(self.client.fetch_depots(game.app_id));
+        match depots {
+            Ok(depots) => {
+                let selected_depot = depots.first().map(|d| d.depot_id);
+                let manifest_input = depots
+                    .first()
+                    .and_then(|d| d.public_manifest_id)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "public".to_string());
+                self.depot_browser = Some(DepotBrowserState {
+                    app_id: game.app_id,
+                    game_name: game.name.clone(),
+                    depots,
+                    selected_depot,
+                    manifest_input,
+                    files: Vec::new(),
+                });
+            }
+            Err(err) => {
+                self.status = format!("Failed to load depots for {}: {err}", game.name);
+            }
+        }
+    }
+
+    fn draw_uninstall_modal(&mut self, ctx: &egui::Context) {
+        let mut do_uninstall = None;
+        let mut close = false;
+        if let Some(modal) = &mut self.uninstall_modal {
+            egui::Window::new(format!("Uninstall {}?", modal.game_name))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("Uninstall {}?", modal.game_name));
+                    ui.checkbox(
+                        &mut modal.delete_prefix,
+                        "Also delete Compatibility Data (Saves & Prefixes)",
+                    )
+                    .on_hover_text(
+                        "Check this to perform a clean wipe. Uncheck to keep saves for later.",
+                    );
+                    ui.small(
+                        "Check this to perform a clean wipe. Uncheck to keep saves for later.",
+                    );
+                    ui.small("Steam userdata/cloud local cache is intentionally preserved.");
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Uninstall")
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(200, 45, 45)),
+                            )
+                            .clicked()
+                        {
+                            do_uninstall =
+                                Some((modal.app_id, modal.game_name.clone(), modal.delete_prefix));
+                        }
+
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        }
+
+        if let Some((app_id, game_name, delete_prefix)) = do_uninstall {
+            match self.client.uninstall_game(app_id, delete_prefix) {
+                Ok(()) => {
+                    if let Some(game) = self.library.iter_mut().find(|g| g.app_id == app_id) {
+                        game.is_installed = false;
+                        game.install_path = None;
+                        game.update_available = false;
+                        game.local_manifest_ids.clear();
+                    }
+                    self.status = format!("Uninstalled {game_name}");
+                }
+                Err(err) => {
+                    self.status = format!("Failed to uninstall {game_name}: {err}");
+                }
+            }
+            self.uninstall_modal = None;
+        } else if close {
+            self.uninstall_modal = None;
+        }
+    }
+
+    fn draw_depot_browser_window(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut request_refresh: Option<(u32, u32, String)> = None;
+        let mut request_download: Option<(u32, u32, String, String)> = None;
+
+        if let Some(state) = &mut self.depot_browser {
+            egui::Window::new(format!(
+                "Depot Browser - {} ({})",
+                state.game_name, state.app_id
+            ))
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Manifest ID:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.manifest_input)
+                            .hint_text("public or numeric manifest id"),
+                    );
+                    if ui.button("Load Manifest").clicked() {
+                        if let Some(depot_id) = state.selected_depot {
+                            request_refresh =
+                                Some((state.app_id, depot_id, state.manifest_input.clone()));
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.columns(2, |columns| {
+                    columns[0].heading("Depots");
+                    egui::ScrollArea::vertical().show(&mut columns[0], |ui| {
+                        for depot in &state.depots {
+                            let label = format!(
+                                "{} - {} ({} bytes)",
+                                depot.depot_id, depot.name, depot.max_size
+                            );
+                            if ui
+                                .selectable_label(
+                                    state.selected_depot == Some(depot.depot_id),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                state.selected_depot = Some(depot.depot_id);
+                                if let Some(public_id) = depot.public_manifest_id {
+                                    state.manifest_input = public_id.to_string();
+                                }
+                            }
+                        }
+                    });
+
+                    columns[1].heading("Files");
+                    egui::ScrollArea::vertical().show(&mut columns[1], |ui| {
+                        for file in &state.files {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} ({} bytes)", file.filename, file.size));
+                                ui.small(format!("sha:{} chunks:{}", file.sha_hash, file.chunks));
+                                if ui.button("Download").clicked() {
+                                    if let Some(depot_id) = state.selected_depot {
+                                        request_download = Some((
+                                            state.app_id,
+                                            depot_id,
+                                            state.manifest_input.clone(),
+                                            file.filename.clone(),
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        }
+
+        if let Some((appid, depot_id, manifest, file)) = request_download {
+            let out = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("depot_downloads")
+                .join(appid.to_string());
+            match self
+                .client
+                .download_single_file(appid, depot_id, &manifest, &file, &out)
+            {
+                Ok(()) => self.status = format!("Downloaded {file} to {}", out.display()),
+                Err(err) => self.status = format!("Single-file download failed: {err}"),
+            }
+        }
+
+        if let Some((appid, depot_id, manifest)) = request_refresh {
+            match self
+                .runtime
+                .block_on(self.client.fetch_manifest_files(appid, depot_id, &manifest))
+            {
+                Ok(files) => {
+                    if let Some(state) = &mut self.depot_browser {
+                        state.files = files;
+                    }
+                    self.status = format!("Loaded manifest {} for depot {}", manifest, depot_id);
+                }
+                Err(err) => {
+                    self.status = format!("Failed to fetch manifest files: {err}");
+                }
+            }
+        }
+
+        if close {
+            self.depot_browser = None;
+        }
+    }
+
     fn auth_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Steam authentication");
         ui.horizontal(|ui| {
@@ -550,6 +810,17 @@ impl eframe::App for SteamLauncher {
                     ui.separator();
                 }
 
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search_text)
+                            .hint_text("Search library..."),
+                    );
+                    if !self.search_text.is_empty() && ui.button("x").clicked() {
+                        self.search_text.clear();
+                    }
+                });
+                ui.separator();
+
                 if self.show_settings {
                     ui.heading("Settings");
                     ui.label("Steam Library Path");
@@ -634,23 +905,54 @@ impl eframe::App for SteamLauncher {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (app_id, name) in &visible_games {
                         let selected = self.selected_app == Some(*app_id);
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(selected, name).clicked() {
-                                self.selected_app = Some(*app_id);
+                        let response = ui.selectable_label(selected, name);
+                        if response.clicked() {
+                            self.selected_app = Some(*app_id);
+                        }
+
+                        response.context_menu(|ui| {
+                            if ui.button("Verify Integrity").clicked() {
+                                match self.client.verify_game(*app_id) {
+                                    Ok(rx) => {
+                                        self.download_receiver = Some(rx);
+                                        self.active_download_appid = Some(*app_id);
+                                        self.status = format!("Started verify for app {}", app_id);
+                                    }
+                                    Err(err) => {
+                                        self.status = format!("Failed to verify {}: {err}", app_id);
+                                    }
+                                }
+                                ui.close();
                             }
-                            if self
-                                .library
-                                .iter()
-                                .find(|g| g.app_id == *app_id)
-                                .map(|g| g.update_available)
-                                .unwrap_or(false)
-                            {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(66, 133, 244),
-                                    "Update Queued",
-                                );
-                            }
+
+                            ui.menu_button("Manage", |ui| {
+                                if ui.button("Uninstall").clicked() {
+                                    if let Some(game) = self.library.iter().find(|g| g.app_id == *app_id).cloned() {
+                                        self.open_uninstall_modal(&game);
+                                    }
+                                    ui.close();
+                                }
+                            });
+
+                            ui.menu_button("Advanced", |ui| {
+                                if ui.button("Depot Browser").clicked() {
+                                    if let Some(game) = self.library.iter().find(|g| g.app_id == *app_id).cloned() {
+                                        self.open_depot_browser(&game);
+                                    }
+                                    ui.close();
+                                }
+                            });
                         });
+
+                        if self
+                            .library
+                            .iter()
+                            .find(|g| g.app_id == *app_id)
+                            .map(|g| g.update_available)
+                            .unwrap_or(false)
+                        {
+                            ui.colored_label(egui::Color32::from_rgb(66, 133, 244), "Update Available");
+                        }
                     }
                 });
             });
@@ -737,7 +1039,7 @@ impl eframe::App for SteamLauncher {
 
                         if game.update_available {
                             let update_button = egui::Button::new(
-                                egui::RichText::new("Update")
+                                egui::RichText::new("⬇ Update")
                                     .color(egui::Color32::WHITE)
                                     .strong(),
                             )
@@ -748,7 +1050,7 @@ impl eframe::App for SteamLauncher {
                                 .add_enabled(!self.client.is_offline(), update_button)
                                 .clicked()
                             {
-                                match self.client.install_game(game.app_id) {
+                                match self.client.update_game(game.app_id) {
                                     Ok(rx) => {
                                         self.download_receiver = Some(rx);
                                         self.active_download_appid = Some(game.app_id);
@@ -798,6 +1100,8 @@ impl eframe::App for SteamLauncher {
             }
         });
 
+        self.draw_uninstall_modal(ctx);
+        self.draw_depot_browser_window(ctx);
         ctx.request_repaint();
     }
 }
