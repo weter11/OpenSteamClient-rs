@@ -64,19 +64,18 @@ pub async fn scan_installed_app_paths() -> Result<HashMap<u32, String>> {
 }
 
 pub async fn scan_installed_app_paths_pathbuf() -> Result<HashMap<u32, PathBuf>> {
-    let config_path = if let Ok(cfg) = load_launcher_config().await {
+    let config_path = load_launcher_config().await.ok().and_then(|cfg| {
         let p = PathBuf::from(cfg.steam_library_path);
         if p.join("steamapps").exists() || p.join("Steam").join("steamapps").exists() {
             Some(p)
         } else {
             None
         }
-    } else {
-        None
-    };
+    });
 
     let root = config_path
-        .unwrap_or_else(|| detect_steam_path().unwrap_or_else(|| PathBuf::from("~/.steam/steam")));
+        .or_else(detect_steam_path)
+        .unwrap_or_else(default_steam_root);
     println!("Scanning Library Root: {:?}", root);
     scan_library(&root).await
 }

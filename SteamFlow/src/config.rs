@@ -26,9 +26,15 @@ impl LauncherConfig {
 
 impl Default for LauncherConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+        let steam_library_path = detect_steam_path()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+                format!("{home}/Games/SteamFlow")
+            });
+
         Self {
-            steam_library_path: format!("{home}/Games/SteamFlow"),
+            steam_library_path,
             proton_version: "experimental".to_string(),
             enable_cloud_sync: true,
             use_shared_compat_data: false,

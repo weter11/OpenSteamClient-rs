@@ -235,14 +235,15 @@ impl SteamLauncher {
                     DownloadProgressState::Completed => {
                         self.status = "Install completed".to_string();
                         if let Some(appid) = self.active_download_appid {
+                            let installed_paths = self
+                                .runtime
+                                .block_on(scan_installed_app_paths())
+                                .unwrap_or_default();
+
                             for g in &mut self.library {
                                 if g.app_id == appid {
-                                    g.is_installed = true;
-                                    let install_dir = std::env::temp_dir()
-                                        .join("steamflow_downloads")
-                                        .join(appid.to_string());
-                                    g.install_path =
-                                        Some(install_dir.to_string_lossy().to_string());
+                                    g.install_path = installed_paths.get(&appid).cloned();
+                                    g.is_installed = g.install_path.is_some();
                                 }
                             }
                         }
