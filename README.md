@@ -1,5 +1,6 @@
 <img src="Assets/opensteam-logo.svg" alt="SteamFlow logo" title="SteamFlow" align="left" height="65" />
 
+Deprecated. Main development in https://github.com/weter11/SteamFlow/
 # SteamFlow
 A custom, lightweight Steam launcher and client written in Rust.
 
